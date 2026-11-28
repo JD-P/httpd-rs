@@ -1065,15 +1065,8 @@ async fn send_response_with_admission(
     }
     let status = StatusCode::from_u16(resp.status)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid response status"))?;
-    let no_body = status.is_informational()
-        || status == StatusCode::NO_CONTENT
-        || status == StatusCode::RESET_CONTENT
-        || status == StatusCode::NOT_MODIFIED
-        || head_only;
-    let body_len = resp.body.known_len();
-    let end = no_body || body_len == Some(0);
-    let preserved_content_length =
-        crate::http::preserved_response_content_length(&resp, head_only)?;
+    let wire = crate::http::response_wire_plan(&resp, head_only, Version::Http2, true, true)?;
+    let end = wire.end_stream;
     let header_sanitizer = crate::http::ResponseHeaderSanitizer::from_response(&resp)?;
     let mut ownership = resp.take_retained_output_ownership();
     let resident = ownership.share_resident()?;
@@ -1129,27 +1122,11 @@ async fn send_response_with_admission(
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad server"))?,
             );
         }
-        if let Some(length) = preserved_content_length {
+        if let Some(length) = wire.content_length {
             headers.append(
                 HeaderName::from_static("content-length"),
                 response_header_value(length.to_string().into_bytes(), &mut queued_head_ownership)
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad length"))?,
-            );
-        } else if let Some(body_len) = body_len.filter(|_| {
-            !status.is_informational()
-                && status != StatusCode::NO_CONTENT
-                && status != StatusCode::RESET_CONTENT
-                && status != StatusCode::NOT_MODIFIED
-        }) {
-            // Body-bearing responses and HEAD responses without an explicit
-            // representation length use the actual selected body length.
-            headers.append(
-                HeaderName::from_static("content-length"),
-                response_header_value(
-                    body_len.to_string().into_bytes(),
-                    &mut queued_head_ownership,
-                )
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad length"))?,
             );
         }
     }
@@ -5724,6 +5701,13 @@ mod tests {
             !headers.contains_key("content-length"),
             "unknown-length H2 response acquired a false Content-Length"
         );
+
+        let head = Response::bytes(200, "text/plain", b"abc".to_vec());
+        let (result, status, headers, body) = response_round_trip(cfg.clone(), head, true).await;
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(status, 200);
+        assert_eq!(headers.get("content-length").unwrap(), "3");
+        assert!(body.is_empty());
 
         let mut reset = Response::bytes(205, "text/plain", b"must not escape".to_vec());
         reset

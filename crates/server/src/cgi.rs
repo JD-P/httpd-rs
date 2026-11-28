@@ -1650,26 +1650,27 @@ pub(crate) fn parse_cgi_response(data: &[u8], version: Version) -> Result<Respon
             return Err(());
         }
         let value = trim_ascii(&line[colon + 1..]);
-        if !httpd_rs_verified::proxy_response_header_admit(name, value) {
+        let action = httpd_rs_verified::backend_response_header_action(
+            httpd_rs_verified::BackendResponseSource::Cgi,
+            name,
+            value,
+            false,
+        );
+        if action == httpd_rs_verified::BackendResponseHeaderAction::Reject {
             return Err(());
         }
         let lname = std::str::from_utf8(name)
             .map_err(|_| ())?
             .to_ascii_lowercase();
-        if lname == "status" {
+        if action == httpd_rs_verified::BackendResponseHeaderAction::Status {
             if saw_status {
                 return Err(());
             }
-            let s = std::str::from_utf8(value).map_err(|_| ())?;
-            let code = s.split_whitespace().next().ok_or(())?;
-            status = code.parse().map_err(|_| ())?;
-            if !httpd_rs_verified::cgi_response_status_admit(status) {
-                return Err(());
-            }
+            status = httpd_rs_verified::cgi_response_status_line_parse(value).ok_or(())?;
             saw_status = true;
             continue;
         }
-        if lname == "connection" {
+        if action == httpd_rs_verified::BackendResponseHeaderAction::Connection {
             if saw_connection {
                 return Err(());
             }
@@ -1689,19 +1690,15 @@ pub(crate) fn parse_cgi_response(data: &[u8], version: Version) -> Result<Respon
             }
             continue;
         }
-        let framing = lname == "content-length" || lname == "transfer-encoding";
-        let hop_by_hop = matches!(
-            lname.as_str(),
-            "keep-alive"
-                | "proxy-authenticate"
-                | "proxy-authorization"
-                | "proxy-connection"
-                | "te"
-                | "trailer"
-                | "upgrade"
-        );
-        if !httpd_rs_verified::cgi_response_header_admit(framing, hop_by_hop, false) {
+        if matches!(
+            action,
+            httpd_rs_verified::BackendResponseHeaderAction::Framing
+                | httpd_rs_verified::BackendResponseHeaderAction::Strip
+        ) {
             continue;
+        }
+        if action != httpd_rs_verified::BackendResponseHeaderAction::Forward {
+            return Err(());
         }
         if lname == "location" {
             if saw_location {
@@ -1771,6 +1768,16 @@ pub(crate) fn parse_cgi_response(data: &[u8], version: Version) -> Result<Respon
     if !crate::http::response_headers_valid(&r) {
         return Err(());
     }
+    httpd_rs_verified::backend_response_refinement(
+        httpd_rs_verified::BackendResponseSource::Cgi,
+        r.status,
+        true,
+        true,
+        true,
+        connection_disposition,
+        r.shared_cache_eligible(),
+    )
+    .ok_or(())?;
     let _ = version;
     Ok(r)
 }

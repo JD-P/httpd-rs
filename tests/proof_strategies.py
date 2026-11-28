@@ -155,6 +155,17 @@ COMPONENT_OVERRIDES = {
     "options_source_fold_rejects_reordered_operation": "Complete configuration merge",
     "options_set_marks_reset_without_erasing_source_trace": "Complete configuration merge",
     "options_set_and_add_are_source_order_sensitive": "Complete configuration merge",
+    "rewrite_template_certificate_covers_the_complete_source": "Rewrite expansion refinement",
+    "completed_rewrite_expansion_is_ordered_and_bounded": "Rewrite expansion refinement",
+    "authorization_leaf_evaluation_failure_never_grants": "Authorization leaf refinement",
+    "authorization_negated_leaf_never_grants": "Authorization leaf refinement",
+    "authorization_leaf_grant_has_positive_evidence": "Authorization leaf refinement",
+    "authorization_head_and_get_share_one_method_identity": "Authorization leaf refinement",
+    "backend_forwarded_header_is_safe_end_to_end_metadata": "Backend response and wire refinement",
+    "backend_framing_and_connection_fields_never_forward": "Backend response and wire refinement",
+    "refined_backend_response_is_safe_to_normalize_and_cache": "Backend response and wire refinement",
+    "response_wire_forbidden_status_never_emits_a_body": "Backend response and wire refinement",
+    "response_wire_h1_and_h2_preserve_representation_semantics": "Backend response and wire refinement",
 }
 
 
@@ -342,6 +353,7 @@ STATE_MACHINE_COMPONENTS = {
     "Hierarchical lease transactions",
     "RequestPlan construction",
     "Complete configuration merge",
+    "Rewrite expansion refinement",
 }
 
 FINITE_CASE_COMPONENTS = {
@@ -367,6 +379,8 @@ FINITE_CASE_COMPONENTS = {
     "Nginx transformation language",
     "Source-neutral scope merge",
     "Common-IR request refinement",
+    "Authorization leaf refinement",
+    "Backend response and wire refinement",
 }
 
 REFINED_INDUCTION_PROOFS = {
@@ -446,6 +460,50 @@ PROPERTY_OVERRIDES = {
     ),
     "lease_terminal_release_is_exactly_once": (
         "A released lease has exactly one release and rejects a second release transition."
+    ),
+    "rewrite_template_certificate_covers_the_complete_source": (
+        "A finished rewrite-template certificate records the exact input byte length and cannot "
+        "claim more source events than bytes; the executable step postconditions separately bind "
+        "each event to the current contiguous source span."
+    ),
+    "completed_rewrite_expansion_is_ordered_and_bounded": (
+        "A completed rewrite expansion consumed every sealed part exactly once in index order, "
+        "records the concrete output length, and remains within the configured output bound."
+    ),
+    "authorization_leaf_evaluation_failure_never_grants": (
+        "A failed Boolean, user, or group provider evaluation cannot produce Granted, including "
+        "when the provider is negated."
+    ),
+    "authorization_negated_leaf_never_grants": (
+        "No negated authorization provider other than the intrinsically unconditional grant kind "
+        "can independently produce Granted."
+    ),
+    "authorization_leaf_grant_has_positive_evidence": (
+        "Every leaf-level grant is either the explicit all-granted provider or is backed by a "
+        "non-negated evaluated match with the required identity/provider availability."
+    ),
+    "authorization_head_and_get_share_one_method_identity": (
+        "The authorization method relation treats HEAD and GET as the same Apache method identity "
+        "in both configured/request directions."
+    ),
+    "backend_forwarded_header_is_safe_end_to_end_metadata": (
+        "Every backend field classified for forwarding has valid name/value bytes and is neither "
+        "framing, connection-nominated, nor a fixed hop-by-hop field."
+    ),
+    "backend_framing_and_connection_fields_never_forward": (
+        "Content-Length, Transfer-Encoding, and Connection are never classified as ordinary "
+        "forwarded backend metadata."
+    ),
+    "refined_backend_response_is_safe_to_normalize_and_cache": (
+        "A backend response certificate has an admitted status and connection disposition, and "
+        "cache eligibility implies the cacheable disposition."
+    ),
+    "response_wire_forbidden_status_never_emits_a_body": (
+        "Every admitted HEAD or status-suppressed response wire plan selects a suppressed body."
+    ),
+    "response_wire_h1_and_h2_preserve_representation_semantics": (
+        "For the same admitted response facts, HTTP/1.1 and HTTP/2 select the same Content-Length, "
+        "end-stream fact, and body-suppression decision."
     ),
     "expression_cursor_advance_strictly_decreases_remaining": (
         "Every admitted expression-parser byte advance strictly reduces the remaining source."

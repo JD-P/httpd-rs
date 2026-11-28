@@ -23422,7 +23422,7 @@ proof fn fnmatch_class_end_subrange(
     }
 }
 
-#[verifier::rlimit(20)]
+#[verifier::rlimit(40)]
 proof fn fnmatch_tokens_refine_recursive_at(
     pattern: Seq<u8>,
     offset: int,
@@ -27249,6 +27249,1166 @@ pub proof fn request_plan_retarget_preserves_mapping_and_generation(
         &&& next.mapping_slot == state.mapping_slot
         &&& next.mapping_kind == state.mapping_kind
         &&& next.target_revision == (state.target_revision as int + 1) as u64
+    },
+{
+}
+
+// ---------------------------------------------------------------------------
+// Rewrite source and expansion refinement
+// ---------------------------------------------------------------------------
+
+/// Cursor carried by the production rewrite-template parser.  The parser may
+/// reject a lexeme after this scanner returns it (for example an unsupported
+/// variable name), but it cannot skip or reinterpret source bytes: every
+/// successful event begins at `cursor` and advances it to the event end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RewriteTemplateSourceState {
+    pub source_len: usize,
+    pub cursor: usize,
+    pub events: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RewriteTemplateSourceKind {
+    Literal,
+    RuleCapture { index: u8 },
+    ConditionCapture { index: u8 },
+    Reference { marker: u8, name_start: usize, name_end: usize },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RewriteTemplateSourceEvent {
+    pub start: usize,
+    pub end: usize,
+    pub kind: RewriteTemplateSourceKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RewriteTemplateSourceCertificate {
+    pub source_len: usize,
+    pub events: usize,
+}
+
+pub open spec fn rewrite_template_source_state_inv(
+    input: Seq<u8>,
+    state: RewriteTemplateSourceState,
+) -> bool {
+    &&& state.source_len as nat == input.len()
+    &&& state.cursor <= state.source_len
+    &&& state.events <= state.cursor
+}
+
+pub open spec fn rewrite_template_source_event_spec(
+    input: Seq<u8>,
+    state: RewriteTemplateSourceState,
+    event: RewriteTemplateSourceEvent,
+) -> bool {
+    &&& rewrite_template_source_state_inv(input, state)
+    &&& event.start == state.cursor
+    &&& event.start < event.end
+    &&& event.end <= state.source_len
+    &&& match event.kind {
+        RewriteTemplateSourceKind::Literal => {
+            &&& event.end == event.start + 1
+            &&& rewrite_expand_token_spec(input, event.start as int)
+                == RewriteExpandToken::Literal
+        }
+        RewriteTemplateSourceKind::RuleCapture { index } => {
+            &&& event.end == event.start + 2
+            &&& rewrite_expand_token_spec(input, event.start as int)
+                == RewriteExpandToken::RuleCapture { index }
+        }
+        RewriteTemplateSourceKind::ConditionCapture { index } => {
+            &&& event.end == event.start + 2
+            &&& rewrite_expand_token_spec(input, event.start as int)
+                == RewriteExpandToken::ConditionCapture { index }
+        }
+        RewriteTemplateSourceKind::Reference { marker, name_start, name_end } => {
+            &&& rewrite_expand_token_spec(input, event.start as int)
+                == RewriteExpandToken::Variable
+            &&& marker == input[event.start as int]
+            &&& name_start == event.start + 2
+            &&& name_start <= name_end
+            &&& event.end == name_end + 1
+            &&& input[name_end as int] == b'}'
+            &&& forall|i: int| name_start as int <= i < name_end as int
+                ==> input[i] != b'}'
+        }
+    }
+}
+
+pub open spec fn rewrite_template_source_certificate_spec(
+    input: Seq<u8>,
+    certificate: RewriteTemplateSourceCertificate,
+) -> bool {
+    certificate.source_len as nat == input.len()
+        && certificate.events <= certificate.source_len
+}
+
+pub fn rewrite_template_source_start(input: &[u8]) -> (state: RewriteTemplateSourceState)
+    ensures rewrite_template_source_state_inv(input@, state),
+{
+    RewriteTemplateSourceState {
+        source_len: input.len(),
+        cursor: 0,
+        events: 0,
+    }
+}
+
+/// Return the next exact source event.  Reference scanning is part of this
+/// executable verified function, so the ordinary-Rust parser does not own a
+/// second search for `}` with potentially different byte consumption.
+pub fn rewrite_template_source_next(
+    input: &[u8],
+    state: RewriteTemplateSourceState,
+) -> (next: Option<(RewriteTemplateSourceState, RewriteTemplateSourceEvent)>)
+    requires
+        rewrite_template_source_state_inv(input@, state),
+        state.cursor < state.source_len,
+    ensures match next {
+        Some((next_state, event)) => {
+            &&& rewrite_template_source_event_spec(input@, state, event)
+            &&& rewrite_template_source_state_inv(input@, next_state)
+            &&& next_state.cursor == event.end
+            &&& next_state.events == state.events + 1
+        }
+        None => true,
+    },
+{
+    let start = state.cursor;
+    let token = rewrite_expand_token(input, start);
+    let event = match token {
+        RewriteExpandToken::Literal => RewriteTemplateSourceEvent {
+            start,
+            end: start + 1,
+            kind: RewriteTemplateSourceKind::Literal,
+        },
+        RewriteExpandToken::RuleCapture { index } => RewriteTemplateSourceEvent {
+            start,
+            end: start + 2,
+            kind: RewriteTemplateSourceKind::RuleCapture { index },
+        },
+        RewriteExpandToken::ConditionCapture { index } => RewriteTemplateSourceEvent {
+            start,
+            end: start + 2,
+            kind: RewriteTemplateSourceKind::ConditionCapture { index },
+        },
+        RewriteExpandToken::Variable => {
+            let mut close = start + 2;
+            while close < input.len() && input[close] != b'}'
+                invariant
+                    start + 2 <= close <= input.len(),
+                    forall|i: int| start as int + 2 <= i < close as int
+                        ==> input@[i] != b'}',
+                decreases input.len() - close,
+            {
+                close = close + 1;
+            }
+            if close == input.len() {
+                return None;
+            }
+            RewriteTemplateSourceEvent {
+                start,
+                end: close + 1,
+                kind: RewriteTemplateSourceKind::Reference {
+                    marker: input[start],
+                    name_start: start + 2,
+                    name_end: close,
+                },
+            }
+        }
+    };
+    Some((
+        RewriteTemplateSourceState {
+            source_len: state.source_len,
+            cursor: event.end,
+            events: state.events + 1,
+        },
+        event,
+    ))
+}
+
+pub fn rewrite_template_source_finish(
+    input: &[u8],
+    state: RewriteTemplateSourceState,
+) -> (certificate: Option<RewriteTemplateSourceCertificate>)
+    requires rewrite_template_source_state_inv(input@, state),
+    ensures match certificate {
+        Some(value) => {
+            &&& state.cursor == input.len()
+            &&& rewrite_template_source_certificate_spec(input@, value)
+            &&& value.events == state.events
+        }
+        None => state.cursor != input.len(),
+    },
+{
+    if state.cursor != input.len() {
+        None
+    } else {
+        Some(RewriteTemplateSourceCertificate {
+            source_len: state.source_len,
+            events: state.events,
+        })
+    }
+}
+
+pub proof fn rewrite_template_certificate_covers_the_complete_source(
+    input: Seq<u8>,
+    certificate: RewriteTemplateSourceCertificate,
+)
+    requires rewrite_template_source_certificate_spec(input, certificate),
+    ensures
+        certificate.source_len as nat == input.len(),
+        certificate.events <= certificate.source_len,
+{
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RewriteExpansionPartKind {
+    Literal,
+    RuleCapture,
+    ConditionCapture,
+    Reference,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RewriteExpansionState {
+    pub total_parts: usize,
+    pub next_part: usize,
+    pub output_len: u64,
+    pub output_limit: u64,
+}
+
+pub open spec fn rewrite_expansion_state_inv(state: RewriteExpansionState) -> bool {
+    state.next_part <= state.total_parts
+        && state.output_len <= state.output_limit
+}
+
+pub fn rewrite_expansion_start(total_parts: usize, output_limit: u64) -> (state: RewriteExpansionState)
+    ensures
+        rewrite_expansion_state_inv(state),
+        state.total_parts == total_parts,
+        state.next_part == 0,
+        state.output_len == 0,
+{
+    RewriteExpansionState {
+        total_parts,
+        next_part: 0,
+        output_len: 0,
+        output_limit,
+    }
+}
+
+/// Advance exactly one sealed template part after its concrete output bytes
+/// have been appended.  Index equality excludes omission, duplication and
+/// reorder; checked length addition binds the certificate to the actual
+/// output vector length at `finish`.
+pub fn rewrite_expansion_step(
+    state: RewriteExpansionState,
+    index: usize,
+    kind: RewriteExpansionPartKind,
+    appended_len: u64,
+) -> (next: Option<RewriteExpansionState>)
+    requires rewrite_expansion_state_inv(state),
+    ensures match next {
+        Some(value) => {
+            &&& rewrite_expansion_state_inv(value)
+            &&& value.total_parts == state.total_parts
+            &&& value.next_part == state.next_part + 1
+            &&& value.output_len == state.output_len + appended_len
+        }
+        None => true,
+    },
+{
+    if index != state.next_part || state.next_part >= state.total_parts {
+        return None;
+    }
+    let Some(output_len) = state.output_len.checked_add(appended_len) else {
+        return None;
+    };
+    if output_len > state.output_limit {
+        return None;
+    }
+    let _ = kind;
+    Some(RewriteExpansionState {
+        total_parts: state.total_parts,
+        next_part: state.next_part + 1,
+        output_len,
+        output_limit: state.output_limit,
+    })
+}
+
+pub open spec fn rewrite_expansion_finish_spec(
+    state: RewriteExpansionState,
+    concrete_len: u64,
+) -> bool {
+    state.next_part == state.total_parts && state.output_len == concrete_len
+}
+
+pub fn rewrite_expansion_finish(state: RewriteExpansionState, concrete_len: u64) -> (complete: bool)
+    requires rewrite_expansion_state_inv(state),
+    ensures complete == rewrite_expansion_finish_spec(state, concrete_len),
+{
+    state.next_part == state.total_parts && state.output_len == concrete_len
+}
+
+/// Byte-exact append primitive used by both reference-name expansion and the
+/// outer rewrite substitution.  Failure leaves the destination unchanged.
+pub fn rewrite_expansion_append(
+    out: &mut Vec<u8>,
+    value: &[u8],
+    limit: usize,
+) -> (appended: bool)
+    ensures
+        appended ==> final(out)@ == old(out)@ + value@,
+        appended ==> final(out)@.len() <= limit,
+        !appended ==> final(out)@ == old(out)@,
+{
+    if out.len() > limit || value.len() > limit - out.len() {
+        false
+    } else {
+        out.extend_from_slice(value);
+        true
+    }
+}
+
+pub proof fn completed_rewrite_expansion_is_ordered_and_bounded(
+    state: RewriteExpansionState,
+    concrete_len: u64,
+)
+    requires
+        rewrite_expansion_state_inv(state),
+        rewrite_expansion_finish_spec(state, concrete_len),
+    ensures
+        state.next_part == state.total_parts,
+        state.output_len == concrete_len,
+        concrete_len <= state.output_limit,
+{
+}
+
+// ---------------------------------------------------------------------------
+// Authorization provider-leaf refinement
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AuthorizationLeafKind {
+    AllGranted,
+    AllDenied,
+    Boolean,
+    ValidUser,
+    User,
+    Group,
+    Unsupported,
+}
+
+/// Sealed observations supplied by concrete providers.  DNS, expression and
+/// password dependencies establish these facts; this reducer owns every
+/// conversion from those facts to the four-valued policy algebra.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AuthorizationLeafFacts {
+    pub evaluated: bool,
+    pub identity_present: bool,
+    pub provider_available: bool,
+    pub matched: bool,
+}
+
+pub open spec fn authorization_leaf_result_spec(
+    kind: AuthorizationLeafKind,
+    negated: bool,
+    facts: AuthorizationLeafFacts,
+) -> PolicyResult {
+    match kind {
+        AuthorizationLeafKind::AllGranted => PolicyResult::Granted,
+        AuthorizationLeafKind::AllDenied | AuthorizationLeafKind::Unsupported => {
+            PolicyResult::Denied
+        }
+        AuthorizationLeafKind::Boolean => {
+            if facts.evaluated {
+                authorization_boolean_provider_spec(facts.matched, negated)
+            } else {
+                PolicyResult::Denied
+            }
+        }
+        AuthorizationLeafKind::ValidUser => authorization_identity_provider_spec(
+            facts.identity_present,
+            facts.identity_present,
+            negated,
+            !negated,
+        ),
+        AuthorizationLeafKind::User => {
+            if facts.evaluated {
+                authorization_identity_provider_spec(
+                    facts.identity_present,
+                    facts.matched,
+                    negated,
+                    true,
+                )
+            } else {
+                PolicyResult::Denied
+            }
+        }
+        AuthorizationLeafKind::Group => {
+            if !facts.identity_present {
+                PolicyResult::AuthRequired
+            } else if !facts.evaluated || !facts.provider_available {
+                PolicyResult::Denied
+            } else {
+                authorization_boolean_provider_spec(facts.matched, negated)
+            }
+        }
+    }
+}
+
+#[inline]
+pub fn authorization_leaf_result(
+    kind: AuthorizationLeafKind,
+    negated: bool,
+    facts: AuthorizationLeafFacts,
+) -> (result: PolicyResult)
+    ensures result == authorization_leaf_result_spec(kind, negated, facts),
+{
+    match kind {
+        AuthorizationLeafKind::AllGranted => PolicyResult::Granted,
+        AuthorizationLeafKind::AllDenied | AuthorizationLeafKind::Unsupported => {
+            PolicyResult::Denied
+        }
+        AuthorizationLeafKind::Boolean => {
+            if facts.evaluated {
+                authorization_boolean_provider(facts.matched, negated)
+            } else {
+                PolicyResult::Denied
+            }
+        }
+        AuthorizationLeafKind::ValidUser => authorization_identity_provider(
+            facts.identity_present,
+            facts.identity_present,
+            negated,
+            !negated,
+        ),
+        AuthorizationLeafKind::User => {
+            if facts.evaluated {
+                authorization_identity_provider(
+                    facts.identity_present,
+                    facts.matched,
+                    negated,
+                    true,
+                )
+            } else {
+                PolicyResult::Denied
+            }
+        }
+        AuthorizationLeafKind::Group => {
+            if !facts.identity_present {
+                PolicyResult::AuthRequired
+            } else if !facts.evaluated || !facts.provider_available {
+                PolicyResult::Denied
+            } else {
+                authorization_boolean_provider(facts.matched, negated)
+            }
+        }
+    }
+}
+
+pub proof fn authorization_leaf_evaluation_failure_never_grants(
+    kind: AuthorizationLeafKind,
+    negated: bool,
+    facts: AuthorizationLeafFacts,
+)
+    requires
+        !facts.evaluated,
+        kind == AuthorizationLeafKind::Boolean
+            || kind == AuthorizationLeafKind::User
+            || kind == AuthorizationLeafKind::Group,
+    ensures authorization_leaf_result_spec(kind, negated, facts) != PolicyResult::Granted,
+{
+}
+
+pub proof fn authorization_negated_leaf_never_grants(
+    kind: AuthorizationLeafKind,
+    facts: AuthorizationLeafFacts,
+)
+    requires kind != AuthorizationLeafKind::AllGranted,
+    ensures authorization_leaf_result_spec(kind, true, facts) != PolicyResult::Granted,
+{
+}
+
+pub proof fn authorization_leaf_grant_has_positive_evidence(
+    kind: AuthorizationLeafKind,
+    negated: bool,
+    facts: AuthorizationLeafFacts,
+)
+    requires authorization_leaf_result_spec(kind, negated, facts) == PolicyResult::Granted,
+    ensures
+        kind == AuthorizationLeafKind::AllGranted
+            || (!negated
+                && ((kind == AuthorizationLeafKind::ValidUser && facts.identity_present)
+                    || (facts.evaluated && facts.matched
+                        && (kind != AuthorizationLeafKind::User || facts.identity_present)
+                        && (kind != AuthorizationLeafKind::Group
+                            || (facts.identity_present && facts.provider_available))))),
+{
+}
+
+pub open spec fn authorization_method_matches_spec(
+    configured: Seq<u8>,
+    request: Seq<u8>,
+) -> bool {
+    if configured == b"HEAD"@ {
+        request == b"HEAD"@ || request == b"GET"@
+    } else if request == b"HEAD"@ {
+        configured == b"GET"@
+    } else {
+        configured == request
+    }
+}
+
+pub fn authorization_method_matches(configured: &[u8], request: &[u8]) -> (matches: bool)
+    ensures matches == authorization_method_matches_spec(configured@, request@),
+{
+    if bytes_eq(configured, b"HEAD") {
+        bytes_eq(request, b"HEAD") || bytes_eq(request, b"GET")
+    } else if bytes_eq(request, b"HEAD") {
+        bytes_eq(configured, b"GET")
+    } else {
+        bytes_eq(configured, request)
+    }
+}
+
+pub proof fn authorization_head_and_get_share_one_method_identity()
+    ensures
+        authorization_method_matches_spec(b"HEAD"@, b"GET"@),
+        authorization_method_matches_spec(b"GET"@, b"HEAD"@),
+{
+}
+
+// ---------------------------------------------------------------------------
+// Backend-response normalization and final wire refinement
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BackendResponseSource {
+    Proxy,
+    Cgi,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BackendResponseHeaderAction {
+    Reject,
+    Status,
+    Framing,
+    Connection,
+    Strip,
+    Forward,
+}
+
+pub open spec fn backend_fixed_hop_header_spec(name: Seq<u8>) -> bool {
+    eq_ignore_ascii_case_spec(name, b"keep-alive"@)
+        || eq_ignore_ascii_case_spec(name, b"proxy-authenticate"@)
+        || eq_ignore_ascii_case_spec(name, b"proxy-authorization"@)
+        || eq_ignore_ascii_case_spec(name, b"proxy-connection"@)
+        || eq_ignore_ascii_case_spec(name, b"te"@)
+        || eq_ignore_ascii_case_spec(name, b"trailer"@)
+        || eq_ignore_ascii_case_spec(name, b"upgrade"@)
+}
+
+fn backend_fixed_hop_header(name: &[u8]) -> (hop: bool)
+    ensures hop == backend_fixed_hop_header_spec(name@),
+{
+    eq_ignore_ascii_case(name, b"keep-alive")
+        || eq_ignore_ascii_case(name, b"proxy-authenticate")
+        || eq_ignore_ascii_case(name, b"proxy-authorization")
+        || eq_ignore_ascii_case(name, b"proxy-connection")
+        || eq_ignore_ascii_case(name, b"te")
+        || eq_ignore_ascii_case(name, b"trailer")
+        || eq_ignore_ascii_case(name, b"upgrade")
+}
+
+pub open spec fn backend_response_header_action_spec(
+    source: BackendResponseSource,
+    name: Seq<u8>,
+    value: Seq<u8>,
+    connection_nominated: bool,
+) -> BackendResponseHeaderAction {
+    backend_response_header_action_from_facts_spec(
+        valid_header_name(name) && valid_header_value(value),
+        match source {
+            BackendResponseSource::Cgi => eq_ignore_ascii_case_spec(name, b"status"@),
+            BackendResponseSource::Proxy => false,
+        },
+        eq_ignore_ascii_case_spec(name, b"content-length"@),
+        eq_ignore_ascii_case_spec(name, b"transfer-encoding"@),
+        eq_ignore_ascii_case_spec(name, b"connection"@),
+        match source {
+            BackendResponseSource::Proxy => eq_ignore_ascii_case_spec(name, b"host"@),
+            BackendResponseSource::Cgi => false,
+        },
+        backend_fixed_hop_header_spec(name),
+        connection_nominated,
+    )
+}
+
+pub open spec fn backend_response_header_action_from_facts_spec(
+    admitted: bool,
+    status_field: bool,
+    content_length_name: bool,
+    transfer_encoding_name: bool,
+    connection_name: bool,
+    strip_host: bool,
+    fixed_hop: bool,
+    connection_nominated: bool,
+) -> BackendResponseHeaderAction {
+    if !admitted {
+        BackendResponseHeaderAction::Reject
+    } else if status_field {
+        BackendResponseHeaderAction::Status
+    } else if content_length_name || transfer_encoding_name {
+        BackendResponseHeaderAction::Framing
+    } else if connection_name {
+        BackendResponseHeaderAction::Connection
+    } else if strip_host || fixed_hop || connection_nominated {
+        BackendResponseHeaderAction::Strip
+    } else {
+        BackendResponseHeaderAction::Forward
+    }
+}
+
+pub fn backend_response_header_action_from_facts(
+    admitted: bool,
+    status_field: bool,
+    content_length_name: bool,
+    transfer_encoding_name: bool,
+    connection_name: bool,
+    strip_host: bool,
+    fixed_hop: bool,
+    connection_nominated: bool,
+) -> (action: BackendResponseHeaderAction)
+    ensures action == backend_response_header_action_from_facts_spec(
+        admitted,
+        status_field,
+        content_length_name,
+        transfer_encoding_name,
+        connection_name,
+        strip_host,
+        fixed_hop,
+        connection_nominated,
+    ),
+{
+    reveal(backend_response_header_action_from_facts_spec);
+    if !admitted {
+        BackendResponseHeaderAction::Reject
+    } else if status_field {
+        BackendResponseHeaderAction::Status
+    } else if content_length_name || transfer_encoding_name {
+        BackendResponseHeaderAction::Framing
+    } else if connection_name {
+        BackendResponseHeaderAction::Connection
+    } else if strip_host || fixed_hop || connection_nominated {
+        BackendResponseHeaderAction::Strip
+    } else {
+        BackendResponseHeaderAction::Forward
+    }
+}
+
+pub fn backend_response_header_action(
+    source: BackendResponseSource,
+    name: &[u8],
+    value: &[u8],
+    connection_nominated: bool,
+) -> (action: BackendResponseHeaderAction)
+    ensures action == backend_response_header_action_spec(
+        source,
+        name@,
+        value@,
+        connection_nominated,
+    ),
+{
+    let admitted = proxy_response_header_admit(name, value);
+    let status_name = eq_ignore_ascii_case(name, b"status");
+    let content_length_name = eq_ignore_ascii_case(name, b"content-length");
+    let transfer_encoding_name = eq_ignore_ascii_case(name, b"transfer-encoding");
+    let connection_name = eq_ignore_ascii_case(name, b"connection");
+    let host_name = eq_ignore_ascii_case(name, b"host");
+    let fixed_hop = backend_fixed_hop_header(name);
+    let status_field = match source {
+        BackendResponseSource::Cgi => status_name,
+        BackendResponseSource::Proxy => false,
+    };
+    let strip_host = match source {
+        BackendResponseSource::Proxy => host_name,
+        BackendResponseSource::Cgi => false,
+    };
+    backend_response_header_action_from_facts(
+        admitted,
+        status_field,
+        content_length_name,
+        transfer_encoding_name,
+        connection_name,
+        strip_host,
+        fixed_hop,
+        connection_nominated,
+    )
+}
+
+pub proof fn backend_forwarded_header_is_safe_end_to_end_metadata(
+    source: BackendResponseSource,
+    name: Seq<u8>,
+    value: Seq<u8>,
+    connection_nominated: bool,
+)
+    requires backend_response_header_action_spec(
+        source,
+        name,
+        value,
+        connection_nominated,
+    ) == BackendResponseHeaderAction::Forward,
+    ensures
+        valid_header_name(name),
+        valid_header_value(value),
+        !connection_nominated,
+        !eq_ignore_ascii_case_spec(name, b"content-length"@),
+        !eq_ignore_ascii_case_spec(name, b"transfer-encoding"@),
+        !eq_ignore_ascii_case_spec(name, b"connection"@),
+        !backend_fixed_hop_header_spec(name),
+{
+}
+
+pub proof fn backend_framing_and_connection_fields_never_forward(
+    source: BackendResponseSource,
+    name: Seq<u8>,
+    value: Seq<u8>,
+    connection_nominated: bool,
+)
+    requires
+        valid_header_name(name),
+        valid_header_value(value),
+        eq_ignore_ascii_case_spec(name, b"content-length"@)
+            || eq_ignore_ascii_case_spec(name, b"transfer-encoding"@)
+            || eq_ignore_ascii_case_spec(name, b"connection"@),
+    ensures backend_response_header_action_spec(
+        source,
+        name,
+        value,
+        connection_nominated,
+    ) != BackendResponseHeaderAction::Forward,
+{
+}
+
+/// Strict CGI Status parser.  The caller has already trimmed surrounding
+/// OWS; the value is exactly three digits followed by either nothing or a
+/// whitespace-separated, control-free reason phrase.
+pub fn cgi_response_status_line_parse(value: &[u8]) -> (status: Option<u16>)
+    ensures match status {
+        Some(code) => {
+            &&& 200 <= code <= 599
+            &&& value@.len() >= 3
+            &&& forall|i: int| 0 <= i < 3 ==> b'0' <= value@[i] && value@[i] <= b'9'
+            &&& (value@.len() == 3 || ((value@[3] == b' ' || value@[3] == b'\t')
+                && forall|i: int| 4 <= i < value@.len()
+                    ==> header_value_byte_ok(value@[i])))
+        }
+        None => true,
+    },
+{
+    if value.len() < 3 {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < 3
+        invariant
+            i <= 3,
+            3 <= value.len(),
+            forall|j: int| 0 <= j < i ==> b'0' <= value@[j] && value@[j] <= b'9',
+        decreases 3 - i,
+    {
+        if value[i] < b'0' || value[i] > b'9' {
+            return None;
+        }
+        i = i + 1;
+    }
+    if value.len() > 3 {
+        if value[3] != b' ' && value[3] != b'\t' {
+            return None;
+        }
+        let mut j: usize = 4;
+        while j < value.len()
+            invariant
+                4 <= j <= value.len(),
+                forall|k: int| 4 <= k < j ==> header_value_byte_ok(value@[k]),
+            decreases value.len() - j,
+        {
+            let byte = value[j];
+            if !(byte == b'\t' || (byte >= 0x20 && byte != 0x7f)) {
+                return None;
+            }
+            j = j + 1;
+        }
+    }
+    let code = ((value[0] - b'0') as u16) * 100
+        + ((value[1] - b'0') as u16) * 10
+        + (value[2] - b'0') as u16;
+    if code < 200 || code > 599 {
+        None
+    } else {
+        Some(code)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BackendResponseCertificate {
+    pub source: BackendResponseSource,
+    pub status: u16,
+    pub cache_eligible: bool,
+}
+
+pub open spec fn backend_response_certificate_spec(
+    certificate: BackendResponseCertificate,
+    connection_disposition: BackendConnectionDisposition,
+) -> bool {
+    &&& 200 <= certificate.status
+    &&& certificate.status <= 599
+    &&& connection_disposition != BackendConnectionDisposition::Reject
+    &&& (certificate.cache_eligible
+        ==> connection_disposition == BackendConnectionDisposition::Cacheable)
+}
+
+pub fn backend_response_refinement(
+    source: BackendResponseSource,
+    status: u16,
+    framing_bound: bool,
+    normalized_headers_valid: bool,
+    body_bound: bool,
+    connection_disposition: BackendConnectionDisposition,
+    cache_eligible: bool,
+) -> (certificate: Option<BackendResponseCertificate>)
+    ensures match certificate {
+        Some(value) => {
+            &&& backend_response_certificate_spec(value, connection_disposition)
+            &&& value.source == source
+            &&& value.status == status
+            &&& framing_bound
+            &&& normalized_headers_valid
+            &&& body_bound
+        }
+        None => true,
+    },
+{
+    reveal(backend_response_certificate_spec);
+    if status < 200 {
+        return None;
+    }
+    if status > 599 {
+        return None;
+    }
+    if !framing_bound {
+        return None;
+    }
+    if !normalized_headers_valid {
+        return None;
+    }
+    if !body_bound {
+        return None;
+    }
+    match connection_disposition {
+        BackendConnectionDisposition::Reject => None,
+        BackendConnectionDisposition::ForwardOnly => {
+            if cache_eligible {
+                None
+            } else {
+                Some(BackendResponseCertificate { source, status, cache_eligible })
+            }
+        }
+        BackendConnectionDisposition::Cacheable => {
+            Some(BackendResponseCertificate { source, status, cache_eligible })
+        }
+    }
+}
+
+pub proof fn refined_backend_response_is_safe_to_normalize_and_cache(
+    certificate: BackendResponseCertificate,
+    connection_disposition: BackendConnectionDisposition,
+)
+    requires backend_response_certificate_spec(certificate, connection_disposition),
+    ensures
+        200 <= certificate.status <= 599,
+        connection_disposition != BackendConnectionDisposition::Reject,
+        certificate.cache_eligible
+            ==> connection_disposition == BackendConnectionDisposition::Cacheable,
+{
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResponseWireProtocol {
+    Http10,
+    Http11,
+    Http2,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResponseWireBody {
+    Suppressed,
+    Known { length: u64 },
+    Chunked,
+    CloseDelimited,
+    H2Stream,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResponseWireConnection {
+    None,
+    Close,
+    KeepAlive,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ResponseWirePlan {
+    pub body: ResponseWireBody,
+    pub content_length: Option<u64>,
+    pub end_stream: bool,
+    pub connection: ResponseWireConnection,
+}
+
+pub open spec fn response_status_suppresses_body(status: u16, head_only: bool) -> bool {
+    head_only || (100 <= status && status < 200)
+        || status == 204 || status == 205 || status == 304
+}
+
+pub open spec fn response_wire_plan_spec(
+    status: u16,
+    head_only: bool,
+    body_len: Option<u64>,
+    preserved_content_length: Option<u64>,
+    protocol: ResponseWireProtocol,
+    keep_alive: bool,
+    request_keep_alive: bool,
+) -> Option<ResponseWirePlan> {
+    if status < 100 || status > 599 {
+        None
+    } else if status == 205 && preserved_content_length != Some(0) {
+        None
+    } else if ((100 <= status && status < 200) || status == 204)
+        && preserved_content_length.is_some()
+    {
+        None
+    } else if !head_only && status != 304 && status != 205
+        && preserved_content_length.is_some()
+    {
+        None
+    } else {
+        let suppressed = response_status_suppresses_body(status, head_only);
+        let content_length = if (100 <= status && status < 200) || status == 204 {
+            None
+        } else if status == 205 {
+            Some(0)
+        } else if head_only {
+            match preserved_content_length {
+                Some(length) => Some(length),
+                None => body_len,
+            }
+        } else if status == 304 {
+            preserved_content_length
+        } else {
+            body_len
+        };
+        let body = if suppressed {
+            ResponseWireBody::Suppressed
+        } else {
+            match body_len {
+                Some(length) => ResponseWireBody::Known { length },
+                None => match protocol {
+                    ResponseWireProtocol::Http10 => ResponseWireBody::CloseDelimited,
+                    ResponseWireProtocol::Http11 => ResponseWireBody::Chunked,
+                    ResponseWireProtocol::Http2 => ResponseWireBody::H2Stream,
+                },
+            }
+        };
+        let connection = match protocol {
+            ResponseWireProtocol::Http2 => ResponseWireConnection::None,
+            ResponseWireProtocol::Http10 => {
+                if !keep_alive || !request_keep_alive || body_len.is_none() {
+                    ResponseWireConnection::Close
+                } else {
+                    ResponseWireConnection::KeepAlive
+                }
+            }
+            ResponseWireProtocol::Http11 => {
+                if !keep_alive || !request_keep_alive {
+                    ResponseWireConnection::Close
+                } else {
+                    ResponseWireConnection::None
+                }
+            }
+        };
+        Some(ResponseWirePlan {
+            body,
+            content_length,
+            end_stream: suppressed || body_len == Some(0),
+            connection,
+        })
+    }
+}
+
+pub fn response_wire_plan(
+    status: u16,
+    head_only: bool,
+    body_len: Option<u64>,
+    preserved_content_length: Option<u64>,
+    protocol: ResponseWireProtocol,
+    keep_alive: bool,
+    request_keep_alive: bool,
+) -> (plan: Option<ResponseWirePlan>)
+    ensures plan == response_wire_plan_spec(
+        status,
+        head_only,
+        body_len,
+        preserved_content_length,
+        protocol,
+        keep_alive,
+        request_keep_alive,
+    ),
+{
+    if status < 100 || status > 599 {
+        return None;
+    }
+    if status == 205 && preserved_content_length != Some(0) {
+        return None;
+    }
+    if ((status >= 100 && status < 200) || status == 204)
+        && preserved_content_length.is_some()
+    {
+        return None;
+    }
+    if !head_only && status != 304 && status != 205 && preserved_content_length.is_some() {
+        return None;
+    }
+    let suppressed = head_only
+        || (status >= 100 && status < 200)
+        || status == 204
+        || status == 205
+        || status == 304;
+    let content_length = if (status >= 100 && status < 200) || status == 204 {
+        None
+    } else if status == 205 {
+        Some(0)
+    } else if head_only {
+        match preserved_content_length {
+            Some(length) => Some(length),
+            None => body_len,
+        }
+    } else if status == 304 {
+        preserved_content_length
+    } else {
+        body_len
+    };
+    let body = if suppressed {
+        ResponseWireBody::Suppressed
+    } else {
+        match body_len {
+            Some(length) => ResponseWireBody::Known { length },
+            None => match protocol {
+                ResponseWireProtocol::Http10 => ResponseWireBody::CloseDelimited,
+                ResponseWireProtocol::Http11 => ResponseWireBody::Chunked,
+                ResponseWireProtocol::Http2 => ResponseWireBody::H2Stream,
+            },
+        }
+    };
+    let connection = match protocol {
+        ResponseWireProtocol::Http2 => ResponseWireConnection::None,
+        ResponseWireProtocol::Http10 => {
+            if !keep_alive || !request_keep_alive || body_len.is_none() {
+                ResponseWireConnection::Close
+            } else {
+                ResponseWireConnection::KeepAlive
+            }
+        }
+        ResponseWireProtocol::Http11 => {
+            if !keep_alive || !request_keep_alive {
+                ResponseWireConnection::Close
+            } else {
+                ResponseWireConnection::None
+            }
+        }
+    };
+    Some(ResponseWirePlan {
+        body,
+        content_length,
+        end_stream: suppressed || body_len == Some(0),
+        connection,
+    })
+}
+
+pub proof fn response_wire_forbidden_status_never_emits_a_body(
+    status: u16,
+    head_only: bool,
+    body_len: Option<u64>,
+    preserved_content_length: Option<u64>,
+    protocol: ResponseWireProtocol,
+    keep_alive: bool,
+    request_keep_alive: bool,
+)
+    requires
+        response_status_suppresses_body(status, head_only),
+        response_wire_plan_spec(
+            status,
+            head_only,
+            body_len,
+            preserved_content_length,
+            protocol,
+            keep_alive,
+            request_keep_alive,
+        ).is_some(),
+    ensures response_wire_plan_spec(
+        status,
+        head_only,
+        body_len,
+        preserved_content_length,
+        protocol,
+        keep_alive,
+        request_keep_alive,
+    ).unwrap().body == ResponseWireBody::Suppressed,
+{
+}
+
+pub proof fn response_wire_h1_and_h2_preserve_representation_semantics(
+    status: u16,
+    head_only: bool,
+    body_len: Option<u64>,
+    preserved_content_length: Option<u64>,
+    keep_alive: bool,
+    request_keep_alive: bool,
+)
+    requires
+        response_wire_plan_spec(
+            status,
+            head_only,
+            body_len,
+            preserved_content_length,
+            ResponseWireProtocol::Http11,
+            keep_alive,
+            request_keep_alive,
+        ).is_some(),
+    ensures {
+        let h1 = response_wire_plan_spec(
+            status,
+            head_only,
+            body_len,
+            preserved_content_length,
+            ResponseWireProtocol::Http11,
+            keep_alive,
+            request_keep_alive,
+        ).unwrap();
+        let h2 = response_wire_plan_spec(
+            status,
+            head_only,
+            body_len,
+            preserved_content_length,
+            ResponseWireProtocol::Http2,
+            keep_alive,
+            request_keep_alive,
+        ).unwrap();
+        &&& h1.content_length == h2.content_length
+        &&& h1.end_stream == h2.end_stream
+        &&& (h1.body == ResponseWireBody::Suppressed
+            <==> h2.body == ResponseWireBody::Suppressed)
     },
 {
 }

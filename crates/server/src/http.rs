@@ -2768,6 +2768,35 @@ pub(crate) fn preserved_response_content_length(
         })
 }
 
+/// Build the one verified semantic wire plan consumed by both HTTP/1 and
+/// HTTP/2. Protocol adapters may encode unknown-length bodies differently,
+/// but status-driven body suppression and representation Content-Length are
+/// selected only here.
+pub(crate) fn response_wire_plan(
+    resp: &Response,
+    head_only: bool,
+    protocol: Version,
+    keep_alive: bool,
+    request_keep_alive: bool,
+) -> io::Result<httpd_rs_verified::ResponseWirePlan> {
+    let preserved = preserved_response_content_length(resp, head_only)?;
+    let protocol = match protocol {
+        Version::Http10 => httpd_rs_verified::ResponseWireProtocol::Http10,
+        Version::Http11 => httpd_rs_verified::ResponseWireProtocol::Http11,
+        Version::Http2 => httpd_rs_verified::ResponseWireProtocol::Http2,
+    };
+    httpd_rs_verified::response_wire_plan(
+        resp.status,
+        head_only,
+        resp.body.known_len(),
+        preserved,
+        protocol,
+        keep_alive,
+        request_keep_alive,
+    )
+    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid response wire plan"))
+}
+
 impl Response {
     pub fn new(status: u16) -> Self {
         Response {
@@ -3250,6 +3279,13 @@ fn serialize_response_head(
     let header_sanitizer = ResponseHeaderSanitizer::from_response(resp)?;
     let body_len = resp.body.known_len();
     let status = resp.status;
+    let wire = response_wire_plan(
+        resp,
+        opts.head_only,
+        opts.protocol,
+        opts.keep_alive,
+        opts.request_keep_alive,
+    )?;
     let mut have_date = false;
     let mut have_server = false;
     for (n, _) in &resp.headers {
@@ -3262,16 +3298,8 @@ fn serialize_response_head(
             have_server = true;
         }
     }
-    let no_body_status =
-        status == 204 || status == 205 || status == 304 || (100..200).contains(&status);
-    let chunked = body_len.is_none()
-        && !opts.head_only
-        && !no_body_status
-        && opts.protocol != Version::Http10;
-    // HEAD and 304 may advertise a selected representation length. The
-    // shared helper validates and canonicalizes exactly one such field; 1xx
-    // and 204 always strip it as RFC 9110 requires.
-    let preserved_content_length = preserved_response_content_length(resp, opts.head_only)?;
+    let no_body_status = matches!(wire.body, httpd_rs_verified::ResponseWireBody::Suppressed);
+    let chunked = matches!(wire.body, httpd_rs_verified::ResponseWireBody::Chunked);
 
     let mut head = Vec::with_capacity(512);
     head.extend_from_slice(b"HTTP/1.1 ");
@@ -3317,24 +3345,21 @@ fn serialize_response_head(
         head.extend_from_slice(value);
         head.extend_from_slice(b"\r\n");
     }
-    if let Some(length) = preserved_content_length {
+    if let Some(length) = wire.content_length {
         head.extend_from_slice(b"Content-Length: ");
         push_decimal(&mut head, length);
-        head.extend_from_slice(b"\r\n");
-    } else if let Some(body_len) = body_len.filter(|_| !no_body_status) {
-        head.extend_from_slice(b"Content-Length: ");
-        push_decimal(&mut head, body_len);
         head.extend_from_slice(b"\r\n");
     } else if chunked {
         head.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
     }
-    let close = !opts.keep_alive
-        || !opts.request_keep_alive
-        || (body_len.is_none() && opts.protocol == Version::Http10);
-    if close {
-        head.extend_from_slice(b"Connection: close\r\n");
-    } else if opts.protocol == Version::Http10 {
-        head.extend_from_slice(b"Connection: keep-alive\r\n");
+    match wire.connection {
+        httpd_rs_verified::ResponseWireConnection::Close => {
+            head.extend_from_slice(b"Connection: close\r\n");
+        }
+        httpd_rs_verified::ResponseWireConnection::KeepAlive => {
+            head.extend_from_slice(b"Connection: keep-alive\r\n");
+        }
+        httpd_rs_verified::ResponseWireConnection::None => {}
     }
     head.extend_from_slice(b"\r\n");
 
@@ -6310,6 +6335,21 @@ mod tests {
         let head = String::from_utf8_lossy(&writer.data);
         assert!(head.contains("Content-Length: 12\r\n"), "{head}");
         assert!(!head.contains("Content-Length: 3\r\n"), "{head}");
+
+        // With no explicit field, H1 and H2 both advertise the selected
+        // representation length while suppressing the HEAD response body.
+        let mut writer = TestWriter {
+            data: Vec::new(),
+            fd: None,
+        };
+        let mut response = Response::bytes(200, "text/plain", b"abc".to_vec());
+        assert_eq!(
+            write_response(&mut writer, &mut response, &opts).unwrap(),
+            0
+        );
+        let head = String::from_utf8_lossy(&writer.data);
+        assert!(head.contains("Content-Length: 3\r\n"), "{head}");
+        assert!(!head.ends_with("abc"), "{head}");
 
         // Informational/204 responses must never carry Content-Length, even
         // when a handler or Header directive supplied one.

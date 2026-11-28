@@ -3940,34 +3940,44 @@ fn proxy_once_budgeted(
         // shape from stricter downstream recipients.
         let name = &line[..colon];
         let value = trim_ascii_bytes(&line[colon + 1..]);
-        if !crate::verified::proxy_response_header_admit(name, value) {
+        let action = crate::verified::backend_response_header_action(
+            crate::verified::BackendResponseSource::Proxy,
+            name,
+            value,
+            false,
+        );
+        if action == crate::verified::BackendResponseHeaderAction::Reject {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "invalid proxy response header",
             ));
         }
-        framing_headers.push((name.to_ascii_lowercase(), value.to_vec()));
-        let name = String::from_utf8(name.to_ascii_lowercase()).map_err(|_| {
+        let lower_name = name.to_ascii_lowercase();
+        if action == crate::verified::BackendResponseHeaderAction::Framing {
+            framing_headers.push((lower_name, value.to_vec()));
+            continue;
+        }
+        let name = String::from_utf8(lower_name).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "invalid proxy response header name",
             )
         })?;
-        if name == "content-length" {
-            continue;
-        }
-        if name == "transfer-encoding" {
-            continue;
-        }
-        if name == "connection" {
+        if action == crate::verified::BackendResponseHeaderAction::Connection {
             backend_closes |= connection_tokens(value)
                 .iter()
                 .any(|token| token == "close");
             header_sanitizer.add_connection_value(value)?;
             continue;
         }
-        if header_sanitizer.is_hop_by_hop(&name) || name == "host" {
+        if action == crate::verified::BackendResponseHeaderAction::Strip {
             continue;
+        }
+        if action != crate::verified::BackendResponseHeaderAction::Forward {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid proxy response header disposition",
+            ));
         }
         if name == "location" {
             let Some(mut clean) = crate::verified::sanitize_header_value(value) else {
@@ -3998,7 +4008,14 @@ fn proxy_once_budgeted(
             "backend Connection field nominates response framing",
         ));
     }
-    headers.retain(|(name, _)| !header_sanitizer.is_hop_by_hop(name));
+    headers.retain(|(name, value)| {
+        crate::verified::backend_response_header_action(
+            crate::verified::BackendResponseSource::Proxy,
+            name.as_bytes(),
+            value,
+            header_sanitizer.has_connection_option(name),
+        ) == crate::verified::BackendResponseHeaderAction::Forward
+    });
     let framing =
         crate::verified::proxy_response_framing(req.method == "HEAD", status, &framing_headers)
             .ok_or_else(|| {
@@ -4053,6 +4070,21 @@ fn proxy_once_budgeted(
                 reader: Box::new(body),
                 len: n as u64,
             };
+            crate::verified::backend_response_refinement(
+                crate::verified::BackendResponseSource::Proxy,
+                response.status,
+                true,
+                crate::http::response_headers_valid(&response),
+                true,
+                connection_disposition,
+                response.shared_cache_eligible(),
+            )
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "proxy response failed normalization refinement",
+                )
+            })?;
             if scope
                 .header_policy
                 .apply(&mut response.headers, response.status)
@@ -4135,6 +4167,21 @@ fn proxy_once_budgeted(
     if let Some(lease) = response_resident {
         response.hold_resident(lease);
     }
+    crate::verified::backend_response_refinement(
+        crate::verified::BackendResponseSource::Proxy,
+        response.status,
+        true,
+        crate::http::response_headers_valid(&response),
+        true,
+        connection_disposition,
+        response.shared_cache_eligible(),
+    )
+    .ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "proxy response failed normalization refinement",
+        )
+    })?;
     if scope
         .header_policy
         .apply(&mut response.headers, response.status)

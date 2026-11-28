@@ -329,7 +329,7 @@ The security kernels live in `crates/verified` and are checked with Verus:
 cargo verus verify -p httpd-rs-verified
 ```
 
-Current result: **1145 verified functions, 0 errors** (percent-decoding,
+Current result: **1189 verified functions, 0 errors** (percent-decoding,
 URI path canonicalization, request-head parsing and body framing, header-value
 sanitization, token validation, proxy request-line/header admission, byte-range
 arithmetic, the mmap/CGI protocol bounds, the lazy request-body/dispatch/output
@@ -373,8 +373,10 @@ invalidation and `[BNE]` escaping, plus the P13 lexical Files-scope handler
 binding proof, the executable `AllowOverride`/`AllowOverrideList`/`Nonfatal`
 admission gate, and the P14 per-depth Files phase plan, proxy-template dynamic
 marker guard, full rewrite-chain resume and duplicate-header merge selection,
-plus the executable rewrite expansion-token/match-action/program-counter state
-machine and recursive configuration kind/phase/deferred-slot/order decisions).
+plus the executable rewrite source-span/ordered-expansion refinement and
+match-action/program-counter state machine, the sealed authorization-leaf
+reducer, shared CGI/proxy response classifier/certificate, common H1/H2 wire
+plan, and recursive configuration kind/phase/deferred-slot/order decisions).
 The latest kernels also model the universal transform capability carried from
 authorization to each protected sink, prove its inode/backend/cache-policy
 requirements, and prove that construction of a typed authorized plan retains
@@ -445,7 +447,7 @@ Current ledger: **72.5% weighted obligations**, **6/6 proof debt**,
 inode-bound sinks**, **3/11 backend-target-bound sinks**, **3/11
 policy-key-bound sinks**, **0 partially bound sinks**, **0 unexplained replay
 failures**, **109 adversarial replay cases** covering the findings classes,
-and **1145 Verus functions with 0 errors** (including the I3 fast-path
+and **1189 Verus functions with 0 errors** (including the I3 fast-path
 prefilter, I14 first-match, the pass-4 I35–I42 alias/limit/CGI/spool/cache/
 expression dispositions, the pass-5 I43–I46 RequireNone/vhost/canonical-peer
 kernels, the pass-6 I47–I49 access-walk/alias-root/cache-target kernels, the
@@ -726,7 +728,7 @@ current instrumented suite is 691 Rust library tests, 8 CLI unit tests, 31 Rust
 integration/property tests, 168 conformance tests and 333 fixed configuration
 cases. The module-by-module reason for the remaining debt and the intended test
 mechanism for each major module are tracked in `docs/coverage-debt.md`.
-The separate Verus gate proves 1145 functions with 0 errors; proof-only code is
+The separate Verus gate proves 1189 functions with 0 errors; proof-only code is
 measured by that gate rather than runtime line coverage.
 
 Real-application integration lives under [`tests/deployments`](tests/deployments/README.md).

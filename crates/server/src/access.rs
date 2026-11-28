@@ -1209,64 +1209,151 @@ fn eval_require(
         Ok(words)
     }
     match r {
-        Require::AllGranted => PolicyResult::Granted,
-        Require::AllDenied => PolicyResult::Denied,
+        Require::AllGranted => crate::verified::authorization_leaf_result(
+            crate::verified::AuthorizationLeafKind::AllGranted,
+            false,
+            crate::verified::AuthorizationLeafFacts {
+                evaluated: true,
+                identity_present: identity.is_some(),
+                provider_available: true,
+                matched: true,
+            },
+        ),
+        Require::AllDenied => crate::verified::authorization_leaf_result(
+            crate::verified::AuthorizationLeafKind::AllDenied,
+            false,
+            crate::verified::AuthorizationLeafFacts {
+                evaluated: true,
+                identity_present: identity.is_some(),
+                provider_available: true,
+                matched: false,
+            },
+        ),
         Require::Ip { negate, nets } => {
             let hit = nets.iter().any(|(n, b)| ip_in_net(peer, *n, *b));
-            crate::verified::authorization_boolean_provider(hit, *negate)
-        }
-        Require::Local { negate } => crate::verified::authorization_boolean_provider(
-            canonical_ip(peer).is_loopback(),
-            *negate,
-        ),
-        Require::Host { negate, names } => {
-            let Ok(names) = expanded_words(names, req, env, peer, url_path) else {
-                return PolicyResult::Denied;
-            };
-            crate::verified::authorization_boolean_provider(
-                reverse_dns_matches_cancellable(peer, &names, req.request_scope()),
+            crate::verified::authorization_leaf_result(
+                crate::verified::AuthorizationLeafKind::Boolean,
                 *negate,
+                crate::verified::AuthorizationLeafFacts {
+                    evaluated: true,
+                    identity_present: identity.is_some(),
+                    provider_available: true,
+                    matched: hit,
+                },
             )
         }
-        Require::Method { negate, methods } => crate::verified::authorization_boolean_provider(
-            methods.iter().any(|m| same_method(m, &req.method)),
+        Require::Local { negate } => crate::verified::authorization_leaf_result(
+            crate::verified::AuthorizationLeafKind::Boolean,
             *negate,
+            crate::verified::AuthorizationLeafFacts {
+                evaluated: true,
+                identity_present: identity.is_some(),
+                provider_available: true,
+                matched: canonical_ip(peer).is_loopback(),
+            },
+        ),
+        Require::Host { negate, names } => {
+            let (evaluated, hit) = match expanded_words(names, req, env, peer, url_path) {
+                Ok(names) => (
+                    true,
+                    reverse_dns_matches_cancellable(peer, &names, req.request_scope()),
+                ),
+                Err(()) => (false, false),
+            };
+            crate::verified::authorization_leaf_result(
+                crate::verified::AuthorizationLeafKind::Boolean,
+                *negate,
+                crate::verified::AuthorizationLeafFacts {
+                    evaluated,
+                    identity_present: identity.is_some(),
+                    provider_available: true,
+                    matched: hit,
+                },
+            )
+        }
+        Require::Method { negate, methods } => crate::verified::authorization_leaf_result(
+            crate::verified::AuthorizationLeafKind::Boolean,
+            *negate,
+            crate::verified::AuthorizationLeafFacts {
+                evaluated: true,
+                identity_present: identity.is_some(),
+                provider_available: true,
+                matched: methods.iter().any(|method| {
+                    crate::verified::authorization_method_matches(
+                        method.as_bytes(),
+                        req.method.as_bytes(),
+                    )
+                }),
+            },
         ),
         Require::ValidUser { negate } => {
             // `Require not valid-user` must carry its negation.  Like every
             // other negated provider it can deny or stay neutral, but cannot
             // independently grant access.
             let hit = identity.is_some();
-            crate::verified::authorization_identity_provider(hit, hit, *negate, !*negate)
+            crate::verified::authorization_leaf_result(
+                crate::verified::AuthorizationLeafKind::ValidUser,
+                *negate,
+                crate::verified::AuthorizationLeafFacts {
+                    evaluated: true,
+                    identity_present: hit,
+                    provider_available: true,
+                    matched: hit,
+                },
+            )
         }
         Require::User { negate, names } => {
-            let Some(identity) = identity else {
-                return crate::verified::authorization_identity_provider(
-                    false, false, *negate, true,
-                );
+            let (evaluated, matched) = if let Some(identity) = identity {
+                match expanded_words(names, req, env, peer, url_path) {
+                    Ok(names) => (true, names.iter().any(|name| name == &identity.user)),
+                    Err(()) => (false, false),
+                }
+            } else {
+                // Missing identity challenges before dynamic operands are
+                // evaluated, preserving Apache's lazy provider behavior.
+                (true, false)
             };
-            let Ok(names) = expanded_words(names, req, env, peer, url_path) else {
-                return PolicyResult::Denied;
-            };
-            crate::verified::authorization_identity_provider(
-                true,
-                names.iter().any(|n| n == &identity.user),
+            crate::verified::authorization_leaf_result(
+                crate::verified::AuthorizationLeafKind::User,
                 *negate,
-                true,
+                crate::verified::AuthorizationLeafFacts {
+                    evaluated,
+                    identity_present: identity.is_some(),
+                    provider_available: true,
+                    matched,
+                },
             )
         }
         Require::Group { negate, names } => {
-            let Some(identity) = identity else {
-                return PolicyResult::AuthRequired;
+            let (evaluated, provider_available, matched) = if let Some(identity) = identity {
+                match expanded_words(names, req, env, peer, url_path) {
+                    Ok(names) => match identity.groups.as_ref() {
+                        Some(groups) => (
+                            true,
+                            true,
+                            groups
+                                .iter()
+                                .any(|group| names.iter().any(|name| name == group)),
+                        ),
+                        None => (true, false, false),
+                    },
+                    Err(()) => (false, false, false),
+                }
+            } else {
+                // As for `Require user`, absence challenges without doing
+                // operand or group-file work.
+                (true, false, false)
             };
-            let Ok(names) = expanded_words(names, req, env, peer, url_path) else {
-                return PolicyResult::Denied;
-            };
-            let Some(groups) = identity.groups.as_ref() else {
-                return httpd_rs_verified::group_provider_result(false, false, *negate);
-            };
-            let member = groups.iter().any(|g| names.iter().any(|n| n == g));
-            httpd_rs_verified::group_provider_result(true, member, *negate)
+            crate::verified::authorization_leaf_result(
+                crate::verified::AuthorizationLeafKind::Group,
+                *negate,
+                crate::verified::AuthorizationLeafFacts {
+                    evaluated,
+                    identity_present: identity.is_some(),
+                    provider_available,
+                    matched,
+                },
+            )
         }
         Require::Env { negate, names } => {
             // mod_authz_core grants the provider when any listed variable is
@@ -1277,7 +1364,16 @@ fn eval_require(
                     .rev()
                     .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
             });
-            crate::verified::authorization_boolean_provider(hit, *negate)
+            crate::verified::authorization_leaf_result(
+                crate::verified::AuthorizationLeafKind::Boolean,
+                *negate,
+                crate::verified::AuthorizationLeafFacts {
+                    evaluated: true,
+                    identity_present: identity.is_some(),
+                    provider_available: true,
+                    matched: hit,
+                },
+            )
         }
         Require::Expr { negate, expr } => {
             // F63/I63: the filesystem path binds `%{REQUEST_FILENAME}`/
@@ -1285,29 +1381,35 @@ fn eval_require(
             // evaluator.
             let mut ctx =
                 crate::expr::Context::new(req, env, peer, docroot, url_path).with_fs_path(fs_path);
-            match expr.eval(&mut ctx) {
-                Ok(value) => {
-                    crate::verified::authorization_boolean_provider(value.truthy(), *negate)
-                }
+            let (evaluated, matched) = match expr.eval(&mut ctx) {
+                Ok(value) => (true, value.truthy()),
                 // An engine/context error is a deny, not a boolean false:
                 // `Require not expr` must never grant because evaluation
                 // failed (P15-C).
-                Err(_) => PolicyResult::Denied,
-            }
+                Err(_) => (false, false),
+            };
+            crate::verified::authorization_leaf_result(
+                crate::verified::AuthorizationLeafKind::Boolean,
+                *negate,
+                crate::verified::AuthorizationLeafFacts {
+                    evaluated,
+                    identity_present: identity.is_some(),
+                    provider_available: true,
+                    matched,
+                },
+            )
         }
-        Require::Unsupported(_) => PolicyResult::Denied,
+        Require::Unsupported(_) => crate::verified::authorization_leaf_result(
+            crate::verified::AuthorizationLeafKind::Unsupported,
+            false,
+            crate::verified::AuthorizationLeafFacts {
+                evaluated: false,
+                identity_present: identity.is_some(),
+                provider_available: false,
+                matched: false,
+            },
+        ),
     }
-}
-
-fn same_method(configured: &str, request: &str) -> bool {
-    // Apache maps HEAD onto GET's method number.
-    let configured = if configured == "HEAD" {
-        "GET"
-    } else {
-        configured
-    };
-    let request = if request == "HEAD" { "GET" } else { request };
-    configured == request
 }
 
 /// Exercise the complete request-identity boundary: RemoteIP chain walking,
@@ -2569,9 +2671,15 @@ mod tests {
 
     #[test]
     fn head_configured_for_get_and_host_provider_reverse_dns() {
-        assert!(same_method("HEAD", "GET"));
-        assert!(same_method("GET", "HEAD"));
-        assert!(!same_method("POST", "GET"));
+        assert!(httpd_rs_verified::authorization_method_matches(
+            b"HEAD", b"GET"
+        ));
+        assert!(httpd_rs_verified::authorization_method_matches(
+            b"GET", b"HEAD"
+        ));
+        assert!(!httpd_rs_verified::authorization_method_matches(
+            b"POST", b"GET"
+        ));
 
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let host = reverse_dns(ip).expect("reverse localhost");
@@ -3922,6 +4030,68 @@ mod tests {
         assert_eq!(
             check(&s, &req("GET"), peer, None, "/x", None),
             Access::Denied
+        );
+    }
+
+    #[test]
+    fn authorization_leaf_refinement_closes_failure_and_negation_cases() {
+        use httpd_rs_verified::{AuthorizationLeafFacts, AuthorizationLeafKind};
+
+        let facts =
+            |evaluated, identity_present, provider_available, matched| AuthorizationLeafFacts {
+                evaluated,
+                identity_present,
+                provider_available,
+                matched,
+            };
+        for kind in [
+            AuthorizationLeafKind::Boolean,
+            AuthorizationLeafKind::User,
+            AuthorizationLeafKind::Group,
+        ] {
+            for negated in [false, true] {
+                assert_ne!(
+                    httpd_rs_verified::authorization_leaf_result(
+                        kind,
+                        negated,
+                        facts(false, true, true, true),
+                    ),
+                    PolicyResult::Granted
+                );
+            }
+        }
+        for kind in [
+            AuthorizationLeafKind::AllDenied,
+            AuthorizationLeafKind::Boolean,
+            AuthorizationLeafKind::ValidUser,
+            AuthorizationLeafKind::User,
+            AuthorizationLeafKind::Group,
+            AuthorizationLeafKind::Unsupported,
+        ] {
+            assert_ne!(
+                httpd_rs_verified::authorization_leaf_result(
+                    kind,
+                    true,
+                    facts(true, true, true, true),
+                ),
+                PolicyResult::Granted
+            );
+        }
+        assert_eq!(
+            httpd_rs_verified::authorization_leaf_result(
+                AuthorizationLeafKind::Group,
+                false,
+                facts(true, false, false, false),
+            ),
+            PolicyResult::AuthRequired
+        );
+        assert_eq!(
+            httpd_rs_verified::authorization_leaf_result(
+                AuthorizationLeafKind::Group,
+                false,
+                facts(true, true, false, true),
+            ),
+            PolicyResult::Denied
         );
     }
 }

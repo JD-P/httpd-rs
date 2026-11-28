@@ -854,6 +854,7 @@ pub struct RewriteFlags {
 pub(crate) struct RewriteTemplate {
     pub(crate) source: String,
     pub(crate) parts: Vec<RewriteTemplatePart>,
+    pub(crate) source_certificate: httpd_rs_verified::RewriteTemplateSourceCertificate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11013,68 +11014,77 @@ pub(crate) fn parse_rewrite_template(value: &str) -> Result<RewriteTemplate, Str
     let bytes = value.as_bytes();
     let mut parts = Vec::new();
     let mut literal = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && matches!(bytes[i], b'$' | b'%') && bytes[i + 1] == b'{' {
-            if !literal.is_empty() {
-                parts.push(RewriteTemplatePart::Literal(std::mem::take(&mut literal)));
+    let mut refinement = httpd_rs_verified::rewrite_template_source_start(bytes);
+    while refinement.cursor < bytes.len() {
+        let Some((next, event)) =
+            httpd_rs_verified::rewrite_template_source_next(bytes, refinement)
+        else {
+            return Err("unterminated rewrite reference".to_string());
+        };
+        refinement = next;
+        match event.kind {
+            httpd_rs_verified::RewriteTemplateSourceKind::Literal => {
+                let byte = bytes[event.start];
+                if byte == b'}' {
+                    return Err("unmatched '}' in rewrite template".into());
+                }
+                literal.push(byte);
             }
-            let close = bytes[i + 2..]
-                .iter()
-                .position(|byte| *byte == b'}')
-                .map(|offset| i + 2 + offset)
-                .ok_or_else(|| "unterminated rewrite reference".to_string())?;
-            let name = std::str::from_utf8(&bytes[i + 2..close])
-                .map_err(|_| "rewrite reference name is not valid UTF-8".to_string())?;
-            if !valid_rewrite_reference(bytes[i], name) {
-                return Err(format!(
-                    "unsupported rewrite reference '{}{{{name}}}'",
-                    bytes[i] as char
-                ));
-            }
-            let map = if bytes[i] == b'$'
-                && !name.starts_with("ENV:")
-                && !name.starts_with("HTTP:")
-                && !name.starts_with("HTTP_")
-            {
-                name.split_once(':').map(|(map, _)| map.to_string())
-            } else {
-                None
-            };
-            parts.push(RewriteTemplatePart::Reference {
-                name: rewrite_name_parts(name)?,
-                map,
-            });
-            i = close + 1;
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-            let capture = match bytes[i] {
-                b'$' | b'\\' => Some(RewriteTemplatePart::RuleCapture(bytes[i + 1] - b'0')),
-                b'%' => Some(RewriteTemplatePart::ConditionCapture(bytes[i + 1] - b'0')),
-                _ => None,
-            };
-            if let Some(capture) = capture {
+            httpd_rs_verified::RewriteTemplateSourceKind::RuleCapture { index } => {
                 if !literal.is_empty() {
                     parts.push(RewriteTemplatePart::Literal(std::mem::take(&mut literal)));
                 }
-                parts.push(capture);
-                i += 2;
-                continue;
+                parts.push(RewriteTemplatePart::RuleCapture(index));
+            }
+            httpd_rs_verified::RewriteTemplateSourceKind::ConditionCapture { index } => {
+                if !literal.is_empty() {
+                    parts.push(RewriteTemplatePart::Literal(std::mem::take(&mut literal)));
+                }
+                parts.push(RewriteTemplatePart::ConditionCapture(index));
+            }
+            httpd_rs_verified::RewriteTemplateSourceKind::Reference {
+                marker,
+                name_start,
+                name_end,
+            } => {
+                if !literal.is_empty() {
+                    parts.push(RewriteTemplatePart::Literal(std::mem::take(&mut literal)));
+                }
+                let name = std::str::from_utf8(&bytes[name_start..name_end])
+                    .map_err(|_| "rewrite reference name is not valid UTF-8".to_string())?;
+                if !valid_rewrite_reference(marker, name) {
+                    return Err(format!(
+                        "unsupported rewrite reference '{}{{{name}}}'",
+                        marker as char
+                    ));
+                }
+                let map = if marker == b'$'
+                    && !name.starts_with("ENV:")
+                    && !name.starts_with("HTTP:")
+                    && !name.starts_with("HTTP_")
+                {
+                    name.split_once(':').map(|(map, _)| map.to_string())
+                } else {
+                    None
+                };
+                parts.push(RewriteTemplatePart::Reference {
+                    name: rewrite_name_parts(name)?,
+                    map,
+                });
             }
         }
-        if bytes[i] == b'}' {
-            return Err("unmatched '}' in rewrite template".into());
-        }
-        literal.push(bytes[i]);
-        i += 1;
     }
     if !literal.is_empty() {
         parts.push(RewriteTemplatePart::Literal(literal));
     }
+    let source_certificate = httpd_rs_verified::rewrite_template_source_finish(bytes, refinement)
+        .ok_or_else(|| {
+        "rewrite template source refinement did not cover the input".to_string()
+    })?;
     Ok(RewriteTemplate {
         source: value.to_string(),
         parts,
+        source_certificate,
     })
 }
 
@@ -20172,5 +20182,35 @@ mod pass11_kernel_tests {
         );
         assert!(scope.conditional_error);
         assert_eq!(cfg.layered_policy_cache.read().unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn rewrite_template_source_refinement_covers_exact_events() {
+        let source = "a$1%2%{REQUEST_URI}${map:key}z";
+        let template = parse_rewrite_template(source).unwrap();
+        assert_eq!(template.source, source);
+        assert_eq!(template.source_certificate.source_len, source.len());
+        assert_eq!(template.source_certificate.events, 6);
+        assert_eq!(template.parts.len(), 6);
+        assert!(matches!(
+            template.parts[0],
+            RewriteTemplatePart::Literal(ref value) if value == b"a"
+        ));
+        assert!(matches!(
+            template.parts[1],
+            RewriteTemplatePart::RuleCapture(1)
+        ));
+        assert!(matches!(
+            template.parts[2],
+            RewriteTemplatePart::ConditionCapture(2)
+        ));
+        assert!(matches!(
+            template.parts[5],
+            RewriteTemplatePart::Literal(ref value) if value == b"z"
+        ));
+
+        assert!(parse_rewrite_template("%{REQUEST_URI").is_err());
+        assert!(parse_rewrite_template("plain}").is_err());
+        assert!(parse_rewrite_template("%{UNSUPPORTED}").is_err());
     }
 }

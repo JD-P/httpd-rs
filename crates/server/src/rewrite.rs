@@ -62,14 +62,9 @@ fn try_prg_map() -> Option<crate::resource::SlotLease> {
 }
 
 fn append_rewrite_output(out: &mut Vec<u8>, value: &[u8]) -> Result<(), String> {
-    if !httpd_rs_verified::bounded_expansion_append_admit(
-        out.len() as u64,
-        value.len() as u64,
-        MAX_REWRITE_OUTPUT_BYTES as u64,
-    ) {
+    if !httpd_rs_verified::rewrite_expansion_append(out, value, MAX_REWRITE_OUTPUT_BYTES) {
         return Err("rewrite expansion exceeds 64 KiB".into());
     }
-    out.extend_from_slice(value);
     Ok(())
 }
 
@@ -1405,26 +1400,50 @@ fn expand_rewrite_template(
     allow_3f: bool,
     escape: Option<&EscapeSpec>,
 ) -> Result<Vec<u8>, String> {
+    if template.source_certificate.source_len != template.source.len() {
+        return Err("rewrite template source certificate does not match its source".into());
+    }
     let mut out = Vec::with_capacity(template.source.len());
-    for part in &template.parts {
-        match part {
-            RewriteTemplatePart::Literal(value) => append_rewrite_output(&mut out, value)?,
+    let mut refinement = httpd_rs_verified::rewrite_expansion_start(
+        template.parts.len(),
+        MAX_REWRITE_OUTPUT_BYTES as u64,
+    );
+    for (index, part) in template.parts.iter().enumerate() {
+        let before = out.len();
+        let kind = match part {
+            RewriteTemplatePart::Literal(value) => {
+                append_rewrite_output(&mut out, value)?;
+                httpd_rs_verified::RewriteExpansionPartKind::Literal
+            }
             RewriteTemplatePart::RuleCapture(index) => {
                 if let Some(value) = caps.get(*index as usize) {
                     append_rewrite_expansion(&mut out, value, allow_3f, escape)?;
                 }
+                httpd_rs_verified::RewriteExpansionPartKind::RuleCapture
             }
             RewriteTemplatePart::ConditionCapture(index) => {
                 if let Some(value) = cond_caps.get(*index as usize) {
                     append_rewrite_expansion(&mut out, value, allow_3f, escape)?;
                 }
+                httpd_rs_verified::RewriteExpansionPartKind::ConditionCapture
             }
             RewriteTemplatePart::Reference { name, .. } => {
                 let name = expand_rewrite_name(name, caps, cond_caps)?;
                 let value = variable_value_bytes(&name, req, ctx, path, query, maps, env)?;
                 append_rewrite_expansion(&mut out, &value, allow_3f, escape)?;
+                httpd_rs_verified::RewriteExpansionPartKind::Reference
             }
-        }
+        };
+        refinement = httpd_rs_verified::rewrite_expansion_step(
+            refinement,
+            index,
+            kind,
+            (out.len() - before) as u64,
+        )
+        .ok_or_else(|| "rewrite expansion refinement rejected a template part".to_string())?;
+    }
+    if !httpd_rs_verified::rewrite_expansion_finish(refinement, out.len() as u64) {
+        return Err("rewrite expansion refinement did not cover every template part".into());
     }
     Ok(out)
 }
@@ -2294,6 +2313,66 @@ mod tests {
                 *expected == RewriteExpandToken::Literal
             );
         }
+
+        let input = b"a$1%2%{REQUEST_URI}z";
+        let mut source = httpd_rs_verified::rewrite_template_source_start(input);
+        let mut events = Vec::new();
+        while source.cursor < input.len() {
+            let (next, event) =
+                httpd_rs_verified::rewrite_template_source_next(input, source).unwrap();
+            assert_eq!(event.start, source.cursor);
+            assert!(event.end > event.start);
+            events.push(event);
+            source = next;
+        }
+        let certificate = httpd_rs_verified::rewrite_template_source_finish(input, source).unwrap();
+        assert_eq!(certificate.source_len, input.len());
+        assert_eq!(certificate.events, events.len());
+
+        let mut expansion = httpd_rs_verified::rewrite_expansion_start(3, 8);
+        let mut concrete = Vec::new();
+        for (index, (kind, bytes)) in [
+            (
+                httpd_rs_verified::RewriteExpansionPartKind::Literal,
+                b"a".as_slice(),
+            ),
+            (
+                httpd_rs_verified::RewriteExpansionPartKind::RuleCapture,
+                b"bc".as_slice(),
+            ),
+            (
+                httpd_rs_verified::RewriteExpansionPartKind::Reference,
+                b"def".as_slice(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(httpd_rs_verified::rewrite_expansion_append(
+                &mut concrete,
+                bytes,
+                8
+            ));
+            expansion = httpd_rs_verified::rewrite_expansion_step(
+                expansion,
+                index,
+                kind,
+                bytes.len() as u64,
+            )
+            .unwrap();
+        }
+        assert_eq!(concrete, b"abcdef");
+        assert!(httpd_rs_verified::rewrite_expansion_finish(
+            expansion,
+            concrete.len() as u64,
+        ));
+        assert!(httpd_rs_verified::rewrite_expansion_step(
+            httpd_rs_verified::rewrite_expansion_start(1, 8),
+            1,
+            httpd_rs_verified::RewriteExpansionPartKind::Literal,
+            1,
+        )
+        .is_none());
 
         let chained = [false, true, false, false];
         assert_eq!(

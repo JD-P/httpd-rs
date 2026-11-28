@@ -99,12 +99,13 @@ In scope:
 
 Out of scope for the first proof:
 
-- TLS, HTTP/2 wire framing, CGI, proxy protocol details, rewrite substitution
+- TLS handshake internals, HTTP/2 transport scheduling, CGI/proxy socket I/O,
+  and rewrite regex/map/provider observations
 - authorization backends (file/Digest/LDAP)
 - regex implementation correctness (the model assumes a trusted `Regex`
   matcher with a stated language)
 - filesystem race semantics beyond the `openat` containment argument
-- logging and response formatting
+- logging and final byte emission below the verified response wire plan
 
 ## 2. Domains
 
@@ -1995,7 +1996,8 @@ The following remain assumptions or separate proofs:
 - the filesystem contents match what the access-file walk sees;
 - path canonicalization and `openat` containment (already separately
   verified in `crates/verified`);
-- h2 wire framing and TLS/CGI/proxy protocol code;
+- h2 dependency scheduling, TLS chain validation and kernel/socket I/O below
+  the verified CGI/proxy response-normalization and response-wire gates;
 - configuration parsing itself (the parser must produce a model accepted by
   the proofs; a parser proof can follow).
 
@@ -2041,7 +2043,7 @@ performs the interleaving.  Production dispatch, cache and websocket paths
 call this evaluator, so configuration/access-file ordering equivalence is by
 construction: there is no second production interleaver.
 
-`crates/verified` now reports **1145 verified functions, 0 errors**. The following pieces are Verus-checked; items marked model-only await a runtime projection/refinement:
+`crates/verified` now reports **1189 verified functions, 0 errors**. The following pieces are Verus-checked; items marked model-only await a runtime projection/refinement:
 
 - `CacheTransactionState` closes lookup, current-generation reauthorization,
   hit/miss, store, publication, reload retirement and targeted invalidation.
@@ -2080,6 +2082,30 @@ construction: there is no second production interleaver.
   its recursive specification for arbitrary patterns and values, and the
   expression parser consumes a verified bounded cursor/depth/work machine.
 
+- `RewriteTemplateSourceState` drives the production rewrite-template parser.
+  Every source event begins at the current cursor, owns one exact nonempty
+  span, and advances to its end; reference closing-brace search is part of the
+  verified scanner. `RewriteExpansionState` then consumes every sealed part in
+  exact index order, uses a byte-exact checked append, and can finish only when
+  its bounded output ledger equals the concrete vector length. Regex results,
+  variable/map values and filesystem observations remain explicit inputs.
+
+- `AuthorizationLeafKind`, `AuthorizationLeafFacts` and
+  `authorization_leaf_result` are now the only production conversion from
+  concrete provider observations into `PolicyResult`. Evaluation failure and
+  negation cannot grant, every grant carries positive evidence, missing
+  identity challenges lazily, and unavailable group data denies. The method
+  provider consumes one verified byte relation that identifies HEAD with GET.
+
+- `BackendResponseHeaderAction`, `BackendResponseCertificate` and
+  `ResponseWirePlan` close backend response normalization through final
+  protocol semantics. CGI and proxy share one field classifier, the CGI
+  status parser is strict and total over admitted bytes, and cache eligibility
+  requires the cacheable connection disposition. HTTP/1 and HTTP/2 consume one
+  plan for body suppression, representation `Content-Length`, end-stream and
+  connection policy; the parity theorem equates the representation decisions
+  while allowing protocol-specific streaming encodings.
+
 - The forked h2 HPACK path calls executable verified kernels for the total
   five-family representation classifier, header-block phase (including the
   rule that a dynamic-table update cannot follow a field across a physical
@@ -2100,8 +2126,8 @@ construction: there is no second production interleaver.
   cap.
 
 - `AuthorizationFoldKind`, `AuthorizationFoldState`,
-  `authorization_fold_start/step/finish/terminal`, and the Boolean/identity
-  provider reducers. `crates/server/src/access.rs` uses this one evaluator for
+  `authorization_fold_start/step/finish/terminal`, and the closed leaf
+  reducer. `crates/server/src/access.rs` uses this one evaluator for
   policy lists and every `<RequireAll>`/`<RequireAny>`/`<RequireNone>` tree.
   Method-inapplicable entries cannot affect the fold; unmatched list semantics
   retain the AND/OR parent distinction; an applicable list containing only
@@ -2109,7 +2135,8 @@ construction: there is no second production interleaver.
   absorbing-prefix theorem justifies lazy short circuit without changing the
   final result. An independent unit oracle exhausts all five fold kinds over
   every three-result tuple and method-activity mask. IP/DNS/expression and
-  credential provider facts remain separate leaf-refinement obligations.
+  credential implementations remain responsible for the sealed facts they
+  supply to the mechanically checked leaf reducer.
 - `RequestPhase`, `RequestPhaseEvent` and `request_phase_step`, consumed by
   both protocol adapters.  The transition proof makes body acquisition
   reachable only after routing selects a body-consuming sink; early policy
@@ -2177,8 +2204,10 @@ construction: there is no second production interleaver.
   internal/proxy/redirect/deny terminal selection. The Expanding phase seals
   the rule's proxy, redirect, query and round-control flags before target
   expansion; expanded observations are rejected outside that phase. Regex,
-  expansion and filesystem observations are event inputs rather than parallel control flow.
-  `RewriteExpandToken` remains the shared verified expansion alphabet.
+  regex and filesystem observations are event inputs rather than parallel
+  control flow. `RewriteExpandToken` remains the shared verified expansion
+  alphabet, and the production source scanner plus ordered output ledger now
+  refine template parsing and byte expansion around those observations.
 - `auth_merge_kind`.  `Scope::merge` uses this three-way verified decision
   (`Replace`/`And`/`Or`) before constructing the authorization tree.
   `auth_merge_kind_properties` proves that `And`/`Or` are impossible without
@@ -2740,7 +2769,7 @@ The current ledger (2026-11-28) is:
   inode-bound, **3/11** backend-target-bound, **3/11** policy-key-bound;
 - unexplained adversarial replay failures: **0** (the CVE replay corpus is
   not yet systematic; the separate finding-replay suite covers F23–P18);
-- Verus: **1145 functions, 0 errors**, with no `assume` or `external_body`
+- Verus: **1189 functions, 0 errors**, with no `assume` or `external_body`
   proof escapes.
 
 The gate fails when proof debt exceeds its budget, the weighted score drops
