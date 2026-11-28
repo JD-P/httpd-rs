@@ -166,6 +166,14 @@ COMPONENT_OVERRIDES = {
     "refined_backend_response_is_safe_to_normalize_and_cache": "Backend response and wire refinement",
     "response_wire_forbidden_status_never_emits_a_body": "Backend response and wire refinement",
     "response_wire_h1_and_h2_preserve_representation_semantics": "Backend response and wire refinement",
+    "completed_nginx_source_covers_the_input": "Nginx source-to-AST refinement",
+    "published_nginx_frontend_classified_every_non_include_node": "Nginx source-to-IR refinement",
+    "admitted_nginx_server_name_table_is_bidirectionally_complete": "Nginx server-name table certification",
+    "admitted_access_layer_plan_has_one_slot_per_complete_layer": ".htaccess parser-to-fold refinement",
+    "cache_composition_served_implies_complete_identity_and_authorization": "Cache end-to-end composition",
+    "cache_composition_published_implies_every_admission_gate": "Cache end-to-end composition",
+    "completed_outbound_http_wire_has_only_admitted_fields": "Outbound HTTP request serialization",
+    "completed_fastcgi_request_has_one_ordered_terminal_sequence": "FastCGI request serialization",
 }
 
 
@@ -354,6 +362,7 @@ STATE_MACHINE_COMPONENTS = {
     "RequestPlan construction",
     "Complete configuration merge",
     "Rewrite expansion refinement",
+    "Cache end-to-end composition",
 }
 
 FINITE_CASE_COMPONENTS = {
@@ -656,6 +665,39 @@ PROPERTY_OVERRIDES = {
     "options_set_and_add_are_source_order_sensitive": (
         "For every nonzero mask, Set-then-Add and Add-then-Set produce different values; therefore "
         "the complete merge may not assume permutation or global associativity."
+    ),
+    "completed_nginx_source_covers_the_input": (
+        "A completed whole-document nginx lexer certificate records the exact source-byte and "
+        "token counts consumed by the production parser."
+    ),
+    "published_nginx_frontend_classified_every_non_include_node": (
+        "A published nginx frontend certificate accounts for every parsed node exactly once as "
+        "either an expanded include or a claimed lowering node, and matches the concrete event, "
+        "route, and server counts."
+    ),
+    "admitted_nginx_server_name_table_is_bidirectionally_complete": (
+        "An admitted nginx server-name table reports equal source/classified counts, forward "
+        "coverage, reverse soundness, and strictly ordered candidate lists."
+    ),
+    "admitted_access_layer_plan_has_one_slot_per_complete_layer": (
+        "An admitted access-file plan contains exactly one distinct plan slot for every complete, "
+        "scope-refined layer."
+    ),
+    "cache_composition_served_implies_complete_identity_and_authorization": (
+        "A cache response can reach Served only while retaining its exact RequestPlan, key, policy "
+        "fingerprint, authorization, and lookup-request admission facts."
+    ),
+    "cache_composition_published_implies_every_admission_gate": (
+        "A cache store can reach Published only after the complete identity, authorization, request, "
+        "response, epoch, and invalidation gates have all succeeded in order."
+    ),
+    "completed_outbound_http_wire_has_only_admitted_fields": (
+        "A completed outbound HTTP/1 request head retains an admitted request line and admitted "
+        "header fields; the executable builder postconditions bind those facts to the exact bytes."
+    ),
+    "completed_fastcgi_request_has_one_ordered_terminal_sequence": (
+        "A completed FastCGI request has passed Begin, the empty PARAMS terminator, and the empty "
+        "STDIN terminator in that order."
     ),
 }
 

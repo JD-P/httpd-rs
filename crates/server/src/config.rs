@@ -4301,6 +4301,19 @@ impl Config {
                 ),
             }]);
         }
+        let total_routes = total_routes.expect("nginx route bound checked above");
+        if !httpd_rs_verified::nginx_frontend_publish_admit(
+            lowered.certificate,
+            lowered.events.len(),
+            total_routes,
+            lowered.routes.len(),
+        ) {
+            return Err(vec![ConfigError {
+                file: path.display().to_string(),
+                line: 0,
+                msg: "nginx frontend source/AST/lowering certificate is incomplete".into(),
+            }]);
+        }
         let mut parser = ParserState {
             events: lowered.events,
             section_stack: Vec::new(),
@@ -4426,13 +4439,15 @@ impl Config {
                     .collect(),
             );
         }
-        let ir = crate::config_ir::ConfigIr::nginx(config, servers).map_err(|msg| {
-            vec![ConfigError {
-                file: path.display().to_string(),
-                line: 0,
-                msg,
-            }]
-        })?;
+        let ir = crate::config_ir::ConfigIr::nginx(config, servers, lowered.certificate).map_err(
+            |msg| {
+                vec![ConfigError {
+                    file: path.display().to_string(),
+                    line: 0,
+                    msg,
+                }]
+            },
+        )?;
         Ok(ir.finalize())
     }
 
@@ -20159,6 +20174,7 @@ mod pass11_kernel_tests {
                 scope: Arc::new(scope),
                 files: Vec::new(),
                 conditionals: Vec::new(),
+                certificate: httpd_rs_verified::access_layer_empty_certificate(),
             }
         };
         let first = layer(false);

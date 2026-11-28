@@ -1047,12 +1047,17 @@ fn check_health_stream(
         "TRACE" => "TRACE",
         _ => "GET",
     };
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
-        backend.host, backend.port
-    )
-    .into_bytes();
-    let Ok(head) = ValidatedProxyHead::new(request, backend, None) else {
+    let mut request = match ProxyWireBuilder::new(method.as_bytes(), path.as_bytes()) {
+        Ok(request) => request,
+        Err(_) => return false,
+    };
+    let host = format!("{}:{}", backend.host, backend.port);
+    if request.header(b"Host", host.as_bytes()).is_err()
+        || request.header(b"Connection", b"close").is_err()
+    {
+        return false;
+    }
+    let Ok(head) = request.finish(backend, None) else {
         return false;
     };
     if stream.write_all(head.as_bytes()).is_err() {
@@ -1587,7 +1592,64 @@ fn validate_proxy_head(head: &[u8]) -> std::io::Result<()> {
 /// sites take this type rather than raw bytes, so the "validate before
 /// every write" rule is visible at the call site and cannot be skipped by
 /// accident when a new path is added.
-struct ValidatedProxyHead(Vec<u8>);
+struct ProxyWireBuilder {
+    state: httpd_rs_verified::OutboundHttpWireState,
+    bytes: Vec<u8>,
+}
+
+impl ProxyWireBuilder {
+    fn new(method: &[u8], target: &[u8]) -> std::io::Result<Self> {
+        let (state, bytes) =
+            httpd_rs_verified::outbound_http_wire_start(method, target, MAX_PROXY_HEAD)
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "unsafe or over-limit proxy request line",
+                    )
+                })?;
+        Ok(Self { state, bytes })
+    }
+
+    fn header(&mut self, name: &[u8], value: &[u8]) -> std::io::Result<()> {
+        let bytes = std::mem::take(&mut self.bytes);
+        let Some((state, bytes)) = httpd_rs_verified::outbound_http_wire_header(
+            self.state,
+            bytes,
+            name,
+            value,
+            MAX_PROXY_HEAD,
+        ) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsafe or over-limit proxy header",
+            ));
+        };
+        self.state = state;
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        backend: &HttpBackend,
+        forwarded_host: Option<&str>,
+    ) -> std::io::Result<ValidatedProxyHead> {
+        let (certificate, bytes) =
+            httpd_rs_verified::outbound_http_wire_finish(self.state, self.bytes, MAX_PROXY_HEAD)
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "incomplete proxy request head",
+                    )
+                })?;
+        ValidatedProxyHead::from_certified(bytes, certificate, backend, forwarded_host)
+    }
+}
+
+struct ValidatedProxyHead {
+    bytes: Vec<u8>,
+    certificate: Option<httpd_rs_verified::OutboundHttpWireCertificate>,
+}
 
 impl ValidatedProxyHead {
     /// Validate the *sources* of the authority text as well as the finished
@@ -1595,6 +1657,40 @@ impl ValidatedProxyHead {
     /// containing CRLF followed by a syntactically valid `Name: value` line
     /// looks like an ordinary additional header.  The component checks make
     /// that shape unrepresentable even if a future parser/rewrite supplies it.
+    fn from_certified(
+        head: Vec<u8>,
+        certificate: httpd_rs_verified::OutboundHttpWireCertificate,
+        backend: &HttpBackend,
+        forwarded_host: Option<&str>,
+    ) -> std::io::Result<Self> {
+        if !valid_backend_host(&backend.host) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsafe proxy backend host",
+            ));
+        }
+        if let Some(host) = forwarded_host {
+            if !valid_forwarded_host(host) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unsafe X-Forwarded-Host",
+                ));
+            }
+        }
+        validate_proxy_head(&head)?;
+        if !certificate.complete || certificate.bytes != head.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "proxy wire certificate does not cover the emitted head",
+            ));
+        }
+        Ok(Self {
+            bytes: head,
+            certificate: Some(certificate),
+        })
+    }
+
+    #[cfg(test)]
     fn new(
         head: Vec<u8>,
         backend: &HttpBackend,
@@ -1615,11 +1711,18 @@ impl ValidatedProxyHead {
             }
         }
         validate_proxy_head(&head)?;
-        Ok(Self(head))
+        Ok(Self {
+            bytes: head,
+            certificate: None,
+        })
     }
 
     fn as_bytes(&self) -> &[u8] {
-        &self.0
+        assert!(
+            self.certificate.is_some(),
+            "production proxy write lacks a wire certificate"
+        );
+        &self.bytes
     }
 }
 
@@ -3206,16 +3309,15 @@ where
     } else {
         format!("{}:{}", target.backend.host, target.backend.port)
     };
-    let mut head = b"GET ".to_vec();
-    head.extend_from_slice(&path);
-    head.extend_from_slice(format!(" HTTP/1.1\r\nHost: {upstream_host}\r\n").as_bytes());
+    let mut head = ProxyWireBuilder::new(b"GET", &path)?;
+    head.header(b"Host", upstream_host.as_bytes())?;
     let upgrade = transformed_header(&transformed, "upgrade").unwrap_or(b"websocket");
     let connection = transformed_header(&transformed, "connection").unwrap_or(b"Upgrade");
     if !upgrade.is_empty() {
-        append_proxy_header(&mut head, b"Upgrade", upgrade);
+        head.header(b"Upgrade", upgrade)?;
     }
     if !connection.is_empty() {
-        append_proxy_header(&mut head, b"Connection", connection);
+        head.header(b"Connection", connection)?;
     }
     let request_tokens = request_connection_tokens(req);
     for (name, value) in req.headers.iter() {
@@ -3231,40 +3333,26 @@ where
         {
             continue;
         }
-        append_proxy_header(&mut head, name.as_bytes(), value);
+        head.header(name.as_bytes(), value)?;
     }
     if transformed_header(&transformed, "x-forwarded-for").is_none() {
-        append_proxy_header(
-            &mut head,
-            b"X-Forwarded-For",
-            peer.ip().to_string().as_bytes(),
-        );
+        head.header(b"X-Forwarded-For", peer.ip().to_string().as_bytes())?;
     }
     if transformed_header(&transformed, "x-forwarded-proto").is_none() {
-        append_proxy_header(
-            &mut head,
-            b"X-Forwarded-Proto",
-            if https { b"https" } else { b"http" },
-        );
+        head.header(b"X-Forwarded-Proto", if https { b"https" } else { b"http" })?;
     }
     if !forwarded_authority.is_empty()
         && transformed_header(&transformed, "x-forwarded-host").is_none()
     {
-        append_proxy_header(
-            &mut head,
-            b"X-Forwarded-Host",
-            forwarded_authority.as_bytes(),
-        );
+        head.header(b"X-Forwarded-Host", forwarded_authority.as_bytes())?;
     }
     for (name, value) in &transformed {
         if matches!(name.as_str(), "host" | "upgrade" | "connection") || value.is_empty() {
             continue;
         }
-        append_proxy_header(&mut head, name.as_bytes(), value);
+        head.header(name.as_bytes(), value)?;
     }
-    head.extend_from_slice(b"\r\n");
-    let head = ValidatedProxyHead::new(
-        head,
+    let head = head.finish(
         &target.backend,
         if forwarded_authority.is_empty() {
             None
@@ -3818,18 +3906,11 @@ fn proxy_once_budgeted(
     } else {
         format!("{}:{}", target.backend.host, target.backend.port)
     };
-    let mut head = Vec::new();
-    head.extend_from_slice(req.method.as_bytes());
-    head.push(b' ');
-    head.extend_from_slice(&path);
-    head.extend_from_slice(format!(" HTTP/1.1\r\nHost: {upstream_host}\r\n").as_bytes());
+    let mut head = ProxyWireBuilder::new(req.method.as_bytes(), &path)?;
+    head.header(b"Host", upstream_host.as_bytes())?;
     let body_len = req.body_len();
     if body_len > 0 {
-        append_proxy_header(
-            &mut head,
-            b"Content-Length",
-            body_len.to_string().as_bytes(),
-        );
+        head.header(b"Content-Length", body_len.to_string().as_bytes())?;
     }
     let request_tokens = request_connection_tokens(req);
     for (name, value) in req.headers.iter() {
@@ -3845,35 +3926,25 @@ fn proxy_once_budgeted(
         {
             continue;
         }
-        append_proxy_header(&mut head, name.as_bytes(), value);
+        head.header(name.as_bytes(), value)?;
     }
     if transformed_header(&transformed, "x-forwarded-for").is_none() {
-        append_proxy_header(
-            &mut head,
-            b"X-Forwarded-For",
-            peer.ip().to_string().as_bytes(),
-        );
+        head.header(b"X-Forwarded-For", peer.ip().to_string().as_bytes())?;
     }
     if transformed_header(&transformed, "x-forwarded-proto").is_none() {
-        append_proxy_header(
-            &mut head,
-            b"X-Forwarded-Proto",
-            if https { b"https" } else { b"http" },
-        );
+        head.header(b"X-Forwarded-Proto", if https { b"https" } else { b"http" })?;
     }
     if !forwarded_host.is_empty() && transformed_header(&transformed, "x-forwarded-host").is_none()
     {
-        append_proxy_header(&mut head, b"X-Forwarded-Host", forwarded_host.as_bytes());
+        head.header(b"X-Forwarded-Host", forwarded_host.as_bytes())?;
     }
     for (name, value) in &transformed {
         if name == "host" || value.is_empty() {
             continue;
         }
-        append_proxy_header(&mut head, name.as_bytes(), value);
+        head.header(name.as_bytes(), value)?;
     }
-    head.extend_from_slice(b"\r\n");
-    let head = ValidatedProxyHead::new(
-        head,
+    let head = head.finish(
         &target.backend,
         if forwarded_host.is_empty() {
             None
@@ -6785,9 +6856,11 @@ mod more_tests {
         }
 
         let safe = b"GET /path HTTP/1.1\r\nHost: 127.0.0.1:9000\r\n\r\n".to_vec();
-        let validated =
-            ValidatedProxyHead::new(safe.clone(), &backend("127.0.0.1"), Some("example.test"))
-                .unwrap();
+        let mut builder = ProxyWireBuilder::new(b"GET", b"/path").unwrap();
+        builder.header(b"Host", b"127.0.0.1:9000").unwrap();
+        let validated = builder
+            .finish(&backend("127.0.0.1"), Some("example.test"))
+            .unwrap();
         assert_eq!(validated.as_bytes(), safe.as_slice());
         assert!(ValidatedProxyHead::new(
             b"GET /path HTTP/1.1\r\nHost: [::1]:9000\r\n\r\n".to_vec(),

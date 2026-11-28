@@ -1498,6 +1498,7 @@ mod tests {
             scope: Arc::new(Scope::default()),
             files: Vec::new(),
             conditionals: Vec::new(),
+            certificate: httpd_rs_verified::access_layer_empty_certificate(),
         };
         let mut plan =
             RequestPlan::resolve(&cfg, None, CanonicalTarget::from_url_path("/").unwrap()).unwrap();
@@ -1583,6 +1584,7 @@ mod tests {
             scope: Arc::new(Scope::default()),
             files: Vec::new(),
             conditionals: Vec::new(),
+            certificate: httpd_rs_verified::access_layer_empty_certificate(),
         };
         let mut plan = RequestPlan::resolve(
             &cfg,
@@ -1627,6 +1629,7 @@ mod tests {
                 scope: Arc::new(Scope::default()),
                 files: Vec::new(),
                 conditionals: Vec::new(),
+                certificate: httpd_rs_verified::access_layer_empty_certificate(),
             }];
             plan.access_may_apply = true;
             plan

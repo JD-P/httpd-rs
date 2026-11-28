@@ -204,10 +204,13 @@ pub struct CgiContext<'a> {
     pub script_file: Option<&'a File>,
 }
 
-fn sanitize_env_value(v: &[u8]) -> String {
-    // NUL cannot appear in an environment variable; replace other non-UTF8
-    // bytes lossily.  CR/LF in headers are rejected by the HTTP parser.
-    String::from_utf8_lossy(v).replace('\0', "")
+fn push_exact_env(env: &mut Vec<(OsString, OsString)>, name: &str, value: &[u8]) {
+    // Unix environment variables are byte strings.  Preserve every admitted
+    // byte; NUL is the sole representation boundary and must fail closed
+    // rather than being removed or changed through lossy UTF-8 conversion.
+    if httpd_rs_verified::cgi_environment_value_admit(value) {
+        env.push((OsString::from(name), OsString::from_vec(value.to_vec())));
+    }
 }
 
 /// Names whose values are calculated from the request, connection or
@@ -250,10 +253,7 @@ pub(crate) fn build_env(ctx: &CgiContext) -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = Vec::new();
     // CGI environment values are byte strings on Unix. Preserve the exact
     // query instead of collapsing distinct octets through lossy UTF-8.
-    env.push((
-        OsString::from("QUERY_STRING"),
-        OsString::from_vec(ctx.req.query.clone()),
-    ));
+    push_exact_env(&mut env, "QUERY_STRING", &ctx.req.query);
     // Apache's CGI REQUEST_URI is the canonical public URL path, without the
     // query string. nginx's conventional `$request_uri` FastCGI parameter
     // includes the original query. Both retain the canonical public path
@@ -263,10 +263,7 @@ pub(crate) fn build_env(ctx: &CgiContext) -> Vec<(OsString, OsString)> {
         request_uri.push(b'?');
         request_uri.extend_from_slice(&ctx.req.query);
     }
-    env.push((
-        OsString::from("REQUEST_URI"),
-        OsString::from_vec(request_uri),
-    ));
+    push_exact_env(&mut env, "REQUEST_URI", &request_uri);
     let mut put = |k: &str, v: String| env.push((OsString::from(k), OsString::from(v)));
     put("GATEWAY_INTERFACE", "CGI/1.1".into());
     put("SERVER_SOFTWARE", ctx.cfg.server_header());
@@ -315,14 +312,16 @@ pub(crate) fn build_env(ctx: &CgiContext) -> Vec<(OsString, OsString)> {
     put("PATH", "/usr/local/bin:/usr/bin:/bin".into());
     put("LANG", "C".into());
     put("TZ", "UTC".into());
+    if ctx.req.header("content-length").is_none() && ctx.req.body_len() > 0 {
+        put("CONTENT_LENGTH", ctx.req.body_len().to_string());
+    }
+    drop(put);
 
     if let Some(ct) = ctx.req.header("content-type") {
-        put("CONTENT_TYPE", sanitize_env_value(ct));
+        push_exact_env(&mut env, "CONTENT_TYPE", ct);
     }
     if let Some(cl) = ctx.req.header("content-length") {
-        put("CONTENT_LENGTH", sanitize_env_value(cl));
-    } else if ctx.req.body_len() > 0 {
-        put("CONTENT_LENGTH", ctx.req.body_len().to_string());
+        push_exact_env(&mut env, "CONTENT_LENGTH", cl);
     }
     for (name, value) in ctx.req.headers.iter() {
         if matches!(
@@ -335,7 +334,7 @@ pub(crate) fn build_env(ctx: &CgiContext) -> Vec<(OsString, OsString)> {
         // httpoxy: a request header named Proxy must never become HTTP_PROXY.
         let env_name = format!("HTTP_{}", name.to_ascii_uppercase().replace('-', "_"));
         if valid_token(env_name.as_bytes()) {
-            put(&env_name, sanitize_env_value(value));
+            push_exact_env(&mut env, &env_name, value);
         }
     }
     for (k, v) in ctx.env {
@@ -2646,6 +2645,8 @@ mod tests {
         req.headers.push("Authorization", "Basic c2VjcmV0");
         req.headers.push("Content-Type", "text/plain");
         req.headers.push("Content-Length", "4");
+        req.headers.push("X-Octets", vec![0x80, 0xff, b'x']);
+        req.headers.push("X-Nul", vec![b'a', 0, b'b']);
         let mut ctx = test_ctx(&cfg, &req, &dir, Path::new("hello.sh"), None);
         let env = build_env(&ctx);
         assert!(!env.iter().any(|(name, _)| name == "HTTP_AUTHORIZATION"));
@@ -2654,6 +2655,10 @@ mod tests {
                 .any(|(name, value)| name == "CONTENT_TYPE"
                     && value.to_string_lossy() == "text/plain")
         );
+        assert!(env.iter().any(|(name, value)| {
+            name == "HTTP_X_OCTETS" && value.as_os_str().as_bytes() == [0x80, 0xff, b'x']
+        }));
+        assert!(!env.iter().any(|(name, _)| name == "HTTP_X_NUL"));
         ctx.pass_authorization = true;
         let env = build_env(&ctx);
         assert!(env.iter().any(|(name, value)| {

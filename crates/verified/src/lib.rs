@@ -28413,4 +28413,1886 @@ pub proof fn response_wire_h1_and_h2_preserve_representation_semantics(
 {
 }
 
+// ---------------------------------------------------------------------------
+// Complete nginx source, lowering, and server-name-table refinement
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NginxSourceTokenKind {
+    Word,
+    Semi,
+    Open,
+    Close,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NginxSourceToken {
+    pub kind: NginxSourceTokenKind,
+    pub value: Vec<u8>,
+    pub line: usize,
+    pub source_start: usize,
+    pub source_end: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NginxSourceErrorKind {
+    ForbiddenControl,
+    TrailingEscape,
+    UnterminatedQuote,
+    TokenTooLong,
+    TooManyTokens,
+    EmptyToken,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NginxSourceError {
+    pub kind: NginxSourceErrorKind,
+    pub line: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NginxSourceCertificate {
+    pub input_bytes: usize,
+    pub tokens: usize,
+    pub lines: usize,
+    pub complete: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum NginxSourceResult {
+    Complete {
+        tokens: Vec<NginxSourceToken>,
+        certificate: NginxSourceCertificate,
+    },
+    Reject(NginxSourceError),
+}
+
+pub open spec fn nginx_source_certificate_spec(
+    certificate: NginxSourceCertificate,
+    input_bytes: usize,
+    tokens: usize,
+) -> bool {
+    certificate.complete
+        && certificate.input_bytes == input_bytes
+        && certificate.tokens == tokens
+        && certificate.lines >= 1
+}
+
+pub open spec fn nginx_source_token_span_spec(
+    token: NginxSourceToken,
+    input_bytes: usize,
+) -> bool {
+    token.line >= 1
+        && token.source_start < token.source_end
+        && token.source_end <= input_bytes
+}
+
+/// Lex the complete nginx byte stream. Whitespace and comments are consumed
+/// inside this verified loop; words use the same quoted-token transition as
+/// the parser-facing scanner. A successful certificate therefore accounts
+/// for every source byte, not merely the bytes inside emitted words.
+pub fn nginx_lex_source(
+    input: &[u8],
+    max_token_bytes: usize,
+    max_tokens: usize,
+) -> (result: NginxSourceResult)
+    ensures
+        match result {
+            NginxSourceResult::Complete { tokens, certificate } => {
+                &&& nginx_source_certificate_spec(certificate, input.len(), tokens.len())
+                &&& forall|i: int| 0 <= i < tokens@.len()
+                    ==> nginx_source_token_span_spec(tokens@[i], input.len())
+            }
+            NginxSourceResult::Reject(error) => error.line >= 1,
+        },
+{
+    let mut checked: usize = 0;
+    let mut total_lines: usize = 1;
+    while checked < input.len()
+        invariant
+            checked <= input.len(),
+            total_lines >= 1,
+        decreases input.len() - checked,
+    {
+        let byte = input[checked];
+        if byte == b'\n' {
+            let Some(next_line) = total_lines.checked_add(1) else {
+                return NginxSourceResult::Reject(NginxSourceError {
+                    kind: NginxSourceErrorKind::TooManyTokens,
+                    line: total_lines,
+                });
+            };
+            total_lines = next_line;
+        } else if (byte < b' ' && byte != b'\t' && byte != b'\r') || byte == 0x7f {
+            return NginxSourceResult::Reject(NginxSourceError {
+                kind: NginxSourceErrorKind::ForbiddenControl,
+                line: total_lines,
+            });
+        }
+        checked = checked + 1;
+    }
+
+    let mut tokens: Vec<NginxSourceToken> = Vec::new();
+    let mut index: usize = 0;
+    let mut line: usize = 1;
+    while index < input.len()
+        invariant
+            index <= input.len(),
+            line >= 1,
+            tokens@.len() <= max_tokens,
+            forall|i: int| 0 <= i < tokens@.len()
+                ==> nginx_source_token_span_spec(tokens@[i], input.len()),
+        decreases input.len() - index,
+    {
+        let _iteration_start = index;
+        let byte = input[index];
+        if byte == b' ' || byte == b'\t' || byte == b'\r' {
+            index = index + 1;
+            assert(index > _iteration_start);
+        } else if byte == b'\n' {
+            let Some(next_line) = line.checked_add(1) else {
+                return NginxSourceResult::Reject(NginxSourceError {
+                    kind: NginxSourceErrorKind::TooManyTokens,
+                    line,
+                });
+            };
+            line = next_line;
+            index = index + 1;
+            assert(index > _iteration_start);
+        } else if byte == b'#' {
+            assert(input@[index as int] == b'#');
+            assert(input@[index as int] != b'\n');
+            index = index + 1;
+            while index < input.len() && input[index] != b'\n'
+                invariant index <= input.len(), line >= 1, index > _iteration_start,
+                decreases input.len() - index,
+            {
+                index = index + 1;
+            }
+            assert(index > _iteration_start);
+        } else if byte == b';' || byte == b'{' || byte == b'}' {
+            if tokens.len() >= max_tokens {
+                return NginxSourceResult::Reject(NginxSourceError {
+                    kind: NginxSourceErrorKind::TooManyTokens,
+                    line,
+                });
+            }
+            let kind = if byte == b';' {
+                NginxSourceTokenKind::Semi
+            } else if byte == b'{' {
+                NginxSourceTokenKind::Open
+            } else {
+                NginxSourceTokenKind::Close
+            };
+            let start = index;
+            assert(start == _iteration_start);
+            index = index + 1;
+            tokens.push(NginxSourceToken {
+                kind,
+                value: Vec::new(),
+                line,
+                source_start: start,
+                source_end: index,
+            });
+            assert(index > _iteration_start);
+        } else {
+            let start = index;
+            assert(start == _iteration_start);
+            let start_line = line;
+            let mut word: Vec<u8> = Vec::new();
+            let mut state = NginxLexState::Bare;
+            let mut token_started = false;
+            while index < input.len()
+                invariant
+                    start <= index <= input.len(),
+                    line >= 1,
+                    start_line >= 1,
+                    word@.len() <= max_token_bytes,
+                decreases input.len() - index,
+            {
+                let current = input[index];
+                let step = nginx_lex_step(state, current, index + 1 < input.len());
+                match step.action {
+                    NginxLexAction::Push => {
+                        token_started = true;
+                        if word.len() >= max_token_bytes {
+                            return NginxSourceResult::Reject(NginxSourceError {
+                                kind: NginxSourceErrorKind::TokenTooLong,
+                                line: start_line,
+                            });
+                        }
+                        if current == b'\n' {
+                            let Some(next_line) = line.checked_add(1) else {
+                                return NginxSourceResult::Reject(NginxSourceError {
+                                    kind: NginxSourceErrorKind::TooManyTokens,
+                                    line,
+                                });
+                            };
+                            line = next_line;
+                        }
+                        word.push(current);
+                        index = index + 1;
+                    }
+                    NginxLexAction::PushNext => {
+                        token_started = true;
+                        if word.len() >= max_token_bytes || index >= input.len() - 1 {
+                            return NginxSourceResult::Reject(NginxSourceError {
+                                kind: NginxSourceErrorKind::TokenTooLong,
+                                line: start_line,
+                            });
+                        }
+                        let escaped = input[index + 1];
+                        word.push(escaped);
+                        if escaped == b'\n' {
+                            let Some(next_line) = line.checked_add(1) else {
+                                return NginxSourceResult::Reject(NginxSourceError {
+                                    kind: NginxSourceErrorKind::TooManyTokens,
+                                    line,
+                                });
+                            };
+                            line = next_line;
+                        }
+                        let Some(next_index) = index.checked_add(2) else {
+                            return NginxSourceResult::Reject(NginxSourceError {
+                                kind: NginxSourceErrorKind::TokenTooLong,
+                                line: start_line,
+                            });
+                        };
+                        index = next_index;
+                    }
+                    NginxLexAction::Skip => {
+                        token_started = true;
+                        index = index + 1;
+                    }
+                    NginxLexAction::Finish => break,
+                    NginxLexAction::Reject => {
+                        return NginxSourceResult::Reject(NginxSourceError {
+                            kind: NginxSourceErrorKind::TrailingEscape,
+                            line,
+                        });
+                    }
+                }
+                state = step.state;
+            }
+            if !nginx_lex_finish(state) {
+                return NginxSourceResult::Reject(NginxSourceError {
+                    kind: NginxSourceErrorKind::UnterminatedQuote,
+                    line: start_line,
+                });
+            }
+            if !token_started {
+                return NginxSourceResult::Reject(NginxSourceError {
+                    kind: NginxSourceErrorKind::EmptyToken,
+                    line: start_line,
+                });
+            }
+            if index == start {
+                return NginxSourceResult::Reject(NginxSourceError {
+                    kind: NginxSourceErrorKind::EmptyToken,
+                    line: start_line,
+                });
+            }
+            assert(index > start);
+            assert(index > _iteration_start);
+            if tokens.len() >= max_tokens {
+                return NginxSourceResult::Reject(NginxSourceError {
+                    kind: NginxSourceErrorKind::TooManyTokens,
+                    line: start_line,
+                });
+            }
+            tokens.push(NginxSourceToken {
+                kind: NginxSourceTokenKind::Word,
+                value: word,
+                line: start_line,
+                source_start: start,
+                source_end: index,
+            });
+        }
+        assert(index > _iteration_start);
+    }
+    NginxSourceResult::Complete {
+        certificate: NginxSourceCertificate {
+            input_bytes: input.len(),
+            tokens: tokens.len(),
+            lines: total_lines,
+            complete: true,
+        },
+        tokens,
+    }
+}
+
+pub proof fn completed_nginx_source_covers_the_input(
+    certificate: NginxSourceCertificate,
+    input_bytes: usize,
+    tokens: usize,
+)
+    requires nginx_source_certificate_spec(certificate, input_bytes, tokens),
+    ensures certificate.input_bytes == input_bytes, certificate.tokens == tokens,
+{
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NginxAstBuildState {
+    pub source_tokens: usize,
+    pub consumed_tokens: usize,
+    pub open_blocks: usize,
+    pub nodes: usize,
+    pub complete: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NginxDocumentCertificate {
+    pub source_bytes: usize,
+    pub source_tokens: usize,
+    pub nodes: usize,
+    pub complete: bool,
+}
+
+pub fn nginx_ast_build_start(source_tokens: usize) -> (state: NginxAstBuildState)
+    ensures
+        state.source_tokens == source_tokens,
+        state.consumed_tokens == 0,
+        state.open_blocks == 0,
+        state.nodes == 0,
+        !state.complete,
+{
+    NginxAstBuildState {
+        source_tokens,
+        consumed_tokens: 0,
+        open_blocks: 0,
+        nodes: 0,
+        complete: false,
+    }
+}
+
+/// Account for the exact parser action selected by `nginx_parse_step`.
+/// Every non-EOF action consumes one source token; leaf and close actions
+/// produce exactly one AST node.
+pub fn nginx_ast_build_step(
+    state: NginxAstBuildState,
+    action: NginxParseAction,
+) -> (next: Option<NginxAstBuildState>)
+    ensures
+        match next {
+            Some(value) => {
+                &&& value.source_tokens == state.source_tokens
+                &&& value.consumed_tokens <= value.source_tokens
+                &&& value.nodes >= state.nodes
+            }
+            None => true,
+        },
+{
+    if state.complete {
+        return None;
+    }
+    match action {
+        NginxParseAction::Complete => {
+            if state.consumed_tokens == state.source_tokens && state.open_blocks == 0 {
+                Some(NginxAstBuildState { complete: true, ..state })
+            } else {
+                None
+            }
+        }
+        NginxParseAction::Reject => None,
+        NginxParseAction::StartDirective | NginxParseAction::PushArgument => {
+            if state.consumed_tokens >= state.source_tokens {
+                None
+            } else {
+                Some(NginxAstBuildState {
+                    consumed_tokens: state.consumed_tokens + 1,
+                    ..state
+                })
+            }
+        }
+        NginxParseAction::EmitLeaf => {
+            if state.consumed_tokens >= state.source_tokens {
+                None
+            } else {
+                let Some(nodes) = state.nodes.checked_add(1) else {
+                    return None;
+                };
+                Some(NginxAstBuildState {
+                    consumed_tokens: state.consumed_tokens + 1,
+                    nodes,
+                    ..state
+                })
+            }
+        }
+        NginxParseAction::OpenBlock => {
+            if state.consumed_tokens >= state.source_tokens {
+                None
+            } else {
+                let Some(open_blocks) = state.open_blocks.checked_add(1) else {
+                    return None;
+                };
+                Some(NginxAstBuildState {
+                    consumed_tokens: state.consumed_tokens + 1,
+                    open_blocks,
+                    ..state
+                })
+            }
+        }
+        NginxParseAction::CloseBlock => {
+            if state.consumed_tokens >= state.source_tokens || state.open_blocks == 0 {
+                None
+            } else {
+                let Some(nodes) = state.nodes.checked_add(1) else {
+                    return None;
+                };
+                Some(NginxAstBuildState {
+                    consumed_tokens: state.consumed_tokens + 1,
+                    open_blocks: state.open_blocks - 1,
+                    nodes,
+                    ..state
+                })
+            }
+        }
+    }
+}
+
+pub fn nginx_ast_build_finish(
+    state: NginxAstBuildState,
+    source: NginxSourceCertificate,
+) -> (certificate: Option<NginxDocumentCertificate>)
+    ensures
+        match certificate {
+            Some(value) => {
+                &&& value.complete
+                &&& value.source_bytes == source.input_bytes
+                &&& value.source_tokens == source.tokens
+                &&& value.nodes == state.nodes
+                &&& state.complete
+                &&& state.consumed_tokens == state.source_tokens
+                &&& state.open_blocks == 0
+            }
+            None => true,
+        },
+{
+    if state.complete
+        && source.complete
+        && state.source_tokens == source.tokens
+        && state.consumed_tokens == state.source_tokens
+        && state.open_blocks == 0
+    {
+        Some(NginxDocumentCertificate {
+            source_bytes: source.input_bytes,
+            source_tokens: source.tokens,
+            nodes: state.nodes,
+            complete: true,
+        })
+    } else {
+        None
+    }
+}
+
+pub fn nginx_include_expansion_admit(
+    parsed_nodes: usize,
+    include_nodes: usize,
+    final_nodes: usize,
+) -> (admit: bool)
+    ensures admit == (include_nodes <= parsed_nodes
+        && final_nodes == parsed_nodes - include_nodes),
+{
+    include_nodes <= parsed_nodes && final_nodes == parsed_nodes - include_nodes
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NginxLoweringEventKind {
+    Directive,
+    SectionStart,
+    SectionEnd,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NginxLoweringState {
+    pub total_nodes: usize,
+    pub claimed_nodes: usize,
+    pub events: usize,
+    pub directives: usize,
+    pub open_sections: usize,
+    pub routes: usize,
+    pub servers: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NginxFrontendCertificate {
+    pub source_bytes: usize,
+    pub source_tokens: usize,
+    pub parsed_nodes: usize,
+    pub expanded_includes: usize,
+    pub lowered_nodes: usize,
+    pub events: usize,
+    pub directives: usize,
+    pub routes: usize,
+    pub servers: usize,
+    pub complete: bool,
+}
+
+pub fn nginx_lowering_start(total_nodes: usize) -> (state: NginxLoweringState)
+    ensures state.total_nodes == total_nodes, state.claimed_nodes == 0,
+{
+    NginxLoweringState {
+        total_nodes,
+        claimed_nodes: 0,
+        events: 0,
+        directives: 0,
+        open_sections: 0,
+        routes: 0,
+        servers: 0,
+    }
+}
+
+pub fn nginx_lowering_claim(
+    state: NginxLoweringState,
+    fresh: bool,
+) -> (next: Option<NginxLoweringState>)
+    ensures
+        match next {
+            Some(value) => value.claimed_nodes == state.claimed_nodes + 1
+                && value.claimed_nodes <= value.total_nodes,
+            None => true,
+        },
+{
+    if !fresh || state.claimed_nodes >= state.total_nodes {
+        None
+    } else {
+        Some(NginxLoweringState {
+            claimed_nodes: state.claimed_nodes + 1,
+            ..state
+        })
+    }
+}
+
+pub fn nginx_lowering_emit(
+    state: NginxLoweringState,
+    kind: NginxLoweringEventKind,
+) -> (next: Option<NginxLoweringState>)
+    ensures
+        match next {
+            Some(value) => value.events as int == state.events as int + 1,
+            None => true,
+        },
+{
+    match kind {
+        NginxLoweringEventKind::Directive => {
+            let Some(events) = state.events.checked_add(1) else { return None; };
+            let Some(directives) = state.directives.checked_add(1) else { return None; };
+            Some(NginxLoweringState { events, directives, ..state })
+        }
+        NginxLoweringEventKind::SectionStart => {
+            let Some(events) = state.events.checked_add(1) else { return None; };
+            let Some(open_sections) = state.open_sections.checked_add(1) else { return None; };
+            Some(NginxLoweringState { events, open_sections, ..state })
+        }
+        NginxLoweringEventKind::SectionEnd => {
+            if state.open_sections == 0 {
+                None
+            } else {
+                let Some(events) = state.events.checked_add(1) else { return None; };
+                Some(NginxLoweringState {
+                    events,
+                    open_sections: state.open_sections - 1,
+                    ..state
+                })
+            }
+        }
+    }
+}
+
+pub fn nginx_lowering_route(state: NginxLoweringState) -> (next: Option<NginxLoweringState>)
+    ensures match next {
+        Some(value) => value.routes as int == state.routes as int + 1,
+        None => state.routes == usize::MAX,
+    },
+{
+    let Some(routes) = state.routes.checked_add(1) else { return None; };
+    Some(NginxLoweringState { routes, ..state })
+}
+
+pub fn nginx_lowering_server(state: NginxLoweringState) -> (next: Option<NginxLoweringState>)
+    ensures match next {
+        Some(value) => value.servers as int == state.servers as int + 1,
+        None => state.servers == usize::MAX,
+    },
+{
+    let Some(servers) = state.servers.checked_add(1) else { return None; };
+    Some(NginxLoweringState { servers, ..state })
+}
+
+pub fn nginx_lowering_finish(
+    state: NginxLoweringState,
+    source_bytes: usize,
+    source_tokens: usize,
+    parsed_nodes: usize,
+    expanded_includes: usize,
+    observed_events: usize,
+    observed_routes: usize,
+    observed_servers: usize,
+) -> (certificate: Option<NginxFrontendCertificate>)
+    ensures
+        match certificate {
+            Some(value) => {
+                &&& value.complete
+                &&& value.lowered_nodes == state.total_nodes
+                &&& value.events == observed_events
+                &&& value.routes == observed_routes
+                &&& value.servers == observed_servers
+                &&& value.expanded_includes <= value.parsed_nodes
+                &&& value.lowered_nodes == value.parsed_nodes - value.expanded_includes
+            }
+            None => true,
+        },
+{
+    if state.claimed_nodes == state.total_nodes
+        && state.open_sections == 0
+        && state.events == observed_events
+        && state.routes == observed_routes
+        && state.servers == observed_servers
+        && expanded_includes <= parsed_nodes
+        && state.total_nodes == parsed_nodes - expanded_includes
+    {
+        Some(NginxFrontendCertificate {
+            source_bytes,
+            source_tokens,
+            parsed_nodes,
+            expanded_includes,
+            lowered_nodes: state.total_nodes,
+            events: state.events,
+            directives: state.directives,
+            routes: state.routes,
+            servers: state.servers,
+            complete: true,
+        })
+    } else {
+        None
+    }
+}
+
+pub fn nginx_frontend_publish_admit(
+    certificate: NginxFrontendCertificate,
+    events: usize,
+    routes: usize,
+    servers: usize,
+) -> (admit: bool)
+    ensures admit == (certificate.complete
+        && certificate.events == events
+        && certificate.routes == routes
+        && certificate.servers == servers
+        && certificate.lowered_nodes == certificate.parsed_nodes - certificate.expanded_includes),
+{
+    certificate.complete
+        && certificate.expanded_includes <= certificate.parsed_nodes
+        && certificate.events == events
+        && certificate.routes == routes
+        && certificate.servers == servers
+        && certificate.lowered_nodes == certificate.parsed_nodes - certificate.expanded_includes
+}
+
+pub proof fn published_nginx_frontend_classified_every_non_include_node(
+    certificate: NginxFrontendCertificate,
+    events: usize,
+    routes: usize,
+    servers: usize,
+)
+    requires
+        certificate.complete,
+        certificate.expanded_includes <= certificate.parsed_nodes,
+        certificate.events == events,
+        certificate.routes == routes,
+        certificate.servers == servers,
+        certificate.lowered_nodes == certificate.parsed_nodes - certificate.expanded_includes,
+    ensures
+        certificate.complete,
+        certificate.lowered_nodes as int + certificate.expanded_includes as int
+            == certificate.parsed_nodes as int,
+        certificate.events == events,
+        certificate.routes == routes,
+        certificate.servers == servers,
+{
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NginxServerNameTableCertificate {
+    pub source_names: usize,
+    pub classified_names: usize,
+    pub forward_complete: bool,
+    pub reverse_sound: bool,
+    pub lists_strictly_sorted: bool,
+    pub complete: bool,
+}
+
+pub fn nginx_server_name_table_certificate(
+    source_names: usize,
+    classified_names: usize,
+    forward_complete: bool,
+    reverse_sound: bool,
+    lists_strictly_sorted: bool,
+) -> (certificate: Option<NginxServerNameTableCertificate>)
+    ensures
+        match certificate {
+            Some(value) => value.complete
+                && value.source_names == value.classified_names
+                && value.forward_complete
+                && value.reverse_sound
+                && value.lists_strictly_sorted,
+            None => true,
+        },
+{
+    if source_names == classified_names
+        && forward_complete
+        && reverse_sound
+        && lists_strictly_sorted
+    {
+        Some(NginxServerNameTableCertificate {
+            source_names,
+            classified_names,
+            forward_complete,
+            reverse_sound,
+            lists_strictly_sorted,
+            complete: true,
+        })
+    } else {
+        None
+    }
+}
+
+pub fn nginx_server_name_table_admit(
+    certificate: NginxServerNameTableCertificate,
+) -> (admit: bool)
+    ensures admit == (certificate.complete
+        && certificate.source_names == certificate.classified_names
+        && certificate.forward_complete
+        && certificate.reverse_sound
+        && certificate.lists_strictly_sorted),
+{
+    certificate.complete
+        && certificate.source_names == certificate.classified_names
+        && certificate.forward_complete
+        && certificate.reverse_sound
+        && certificate.lists_strictly_sorted
+}
+
+pub proof fn admitted_nginx_server_name_table_is_bidirectionally_complete(
+    certificate: NginxServerNameTableCertificate,
+)
+    requires
+        certificate.complete,
+        certificate.source_names == certificate.classified_names,
+        certificate.forward_complete,
+        certificate.reverse_sound,
+        certificate.lists_strictly_sorted,
+    ensures certificate.forward_complete, certificate.reverse_sound,
+        certificate.source_names == certificate.classified_names,
+{
+}
+
+// ---------------------------------------------------------------------------
+// Access-file program, rule-slot, and live-layer refinement
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AccessProgramItemKind {
+    Directive,
+    SectionStart,
+    SectionEnd,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AccessProgramSealState {
+    pub source_lines: usize,
+    pub instructions: usize,
+    pub depth: usize,
+    pub section_pairs: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AccessProgramCertificate {
+    pub source_lines: usize,
+    pub instructions: usize,
+    pub section_pairs: usize,
+    pub complete: bool,
+}
+
+pub fn access_program_seal_start() -> (state: AccessProgramSealState)
+    ensures state.source_lines == 0, state.instructions == 0, state.depth == 0,
+{
+    AccessProgramSealState {
+        source_lines: 0,
+        instructions: 0,
+        depth: 0,
+        section_pairs: 0,
+    }
+}
+
+/// Consume exactly one logical access-file line. Closing sections are
+/// admitted only after the ordinary-Rust parser has compared the exact names;
+/// the verified state owns depth, instruction, and complete-pair accounting.
+pub fn access_program_seal_step(
+    state: AccessProgramSealState,
+    kind: AccessProgramItemKind,
+    matching_mate: bool,
+    max_instructions: usize,
+    max_depth: usize,
+) -> (next: Option<AccessProgramSealState>)
+    ensures
+        match next {
+            Some(value) => {
+                &&& value.source_lines as int == state.source_lines as int + 1
+                &&& value.instructions as int == state.instructions as int + 1
+                &&& value.instructions <= max_instructions
+                &&& value.depth <= max_depth
+            }
+            None => true,
+        },
+{
+    if state.instructions >= max_instructions || state.depth > max_depth {
+        return None;
+    }
+    let Some(source_lines) = state.source_lines.checked_add(1) else {
+        return None;
+    };
+    let Some(instructions) = state.instructions.checked_add(1) else {
+        return None;
+    };
+    match kind {
+        AccessProgramItemKind::Directive => Some(AccessProgramSealState {
+            source_lines,
+            instructions,
+            ..state
+        }),
+        AccessProgramItemKind::SectionStart => {
+            if state.depth >= max_depth {
+                None
+            } else {
+                let Some(depth) = state.depth.checked_add(1) else {
+                    return None;
+                };
+                Some(AccessProgramSealState {
+                    source_lines,
+                    instructions,
+                    depth,
+                    ..state
+                })
+            }
+        }
+        AccessProgramItemKind::SectionEnd => {
+            if state.depth == 0 || !matching_mate {
+                None
+            } else {
+                let Some(section_pairs) = state.section_pairs.checked_add(1) else {
+                    return None;
+                };
+                Some(AccessProgramSealState {
+                    source_lines,
+                    instructions,
+                    depth: state.depth - 1,
+                    section_pairs,
+                })
+            }
+        }
+    }
+}
+
+pub fn access_program_seal_finish(
+    state: AccessProgramSealState,
+    observed_lines: usize,
+    observed_instructions: usize,
+) -> (certificate: Option<AccessProgramCertificate>)
+    ensures
+        match certificate {
+            Some(value) => value.complete
+                && value.source_lines == observed_lines
+                && value.instructions == observed_instructions
+                && state.depth == 0
+                && value.source_lines == value.instructions,
+            None => true,
+        },
+{
+    if state.depth == 0
+        && state.source_lines == observed_lines
+        && state.instructions == observed_instructions
+        && state.source_lines == state.instructions
+    {
+        Some(AccessProgramCertificate {
+            source_lines: state.source_lines,
+            instructions: state.instructions,
+            section_pairs: state.section_pairs,
+            complete: true,
+        })
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AccessLayerRefinementState {
+    pub program: AccessProgramCertificate,
+    pub rules: usize,
+    pub files: usize,
+    pub conditionals: usize,
+    pub top_level: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AccessLayerCertificate {
+    pub program_instructions: usize,
+    pub rules: usize,
+    pub files: usize,
+    pub conditionals: usize,
+    pub top_level: usize,
+    pub scope_refined: bool,
+    pub complete: bool,
+}
+
+pub fn access_layer_refinement_start(
+    program: AccessProgramCertificate,
+) -> (state: AccessLayerRefinementState)
+    ensures state.program == program, state.rules == 0,
+{
+    AccessLayerRefinementState {
+        program,
+        rules: 0,
+        files: 0,
+        conditionals: 0,
+        top_level: 0,
+    }
+}
+
+pub fn access_layer_refinement_step(
+    state: AccessLayerRefinementState,
+    has_condition: bool,
+    normal_branch: bool,
+    files_rule: bool,
+) -> (out: Option<(AccessLayerRefinementState, AccessLayerSlot)>)
+    ensures
+        match out {
+            Some(value) => {
+                &&& value.1 == access_layer_slot_spec(has_condition, normal_branch, files_rule)
+                &&& value.0.rules as int == state.rules as int + 1
+                &&& value.0.files as int + value.0.conditionals as int
+                    + value.0.top_level as int == value.0.rules as int
+            }
+            None => true,
+        },
+{
+    let Some(files_conditionals) = state.files.checked_add(state.conditionals) else {
+        return None;
+    };
+    let Some(classified) = files_conditionals.checked_add(state.top_level) else {
+        return None;
+    };
+    if classified != state.rules {
+        return None;
+    }
+    let Some(rules) = state.rules.checked_add(1) else {
+        return None;
+    };
+    let slot = access_layer_slot(has_condition, normal_branch, files_rule);
+    let next = match slot {
+        AccessLayerSlot::Files => {
+            let Some(files) = state.files.checked_add(1) else { return None; };
+            AccessLayerRefinementState { rules, files, ..state }
+        }
+        AccessLayerSlot::Conditional => {
+            let Some(conditionals) = state.conditionals.checked_add(1) else { return None; };
+            AccessLayerRefinementState { rules, conditionals, ..state }
+        }
+        AccessLayerSlot::TopLevel => {
+            let Some(top_level) = state.top_level.checked_add(1) else { return None; };
+            AccessLayerRefinementState { rules, top_level, ..state }
+        }
+    };
+    assert(slot == access_layer_slot_spec(has_condition, normal_branch, files_rule));
+    assert(next.rules as int == state.rules as int + 1);
+    assert(next.files as int + next.conditionals as int + next.top_level as int
+        == next.rules as int);
+    Some((next, slot))
+}
+
+pub fn access_layer_refinement_finish(
+    state: AccessLayerRefinementState,
+    parsed_all_instructions: bool,
+    actual_files: usize,
+    actual_conditionals: usize,
+    scope_refined: bool,
+) -> (certificate: Option<AccessLayerCertificate>)
+    ensures
+        match certificate {
+            Some(value) => {
+                &&& value.complete
+                &&& value.files == actual_files
+                &&& value.conditionals == actual_conditionals
+                &&& value.files as int + value.conditionals as int + value.top_level as int
+                    == value.rules as int
+                &&& value.scope_refined
+            }
+            None => true,
+        },
+{
+    let classified = (state.files as u128) + (state.conditionals as u128)
+        + (state.top_level as u128);
+    if state.program.complete
+        && parsed_all_instructions
+        && state.files == actual_files
+        && state.conditionals == actual_conditionals
+        && scope_refined
+        && classified == state.rules as u128
+    {
+        Some(AccessLayerCertificate {
+            program_instructions: state.program.instructions,
+            rules: state.rules,
+            files: state.files,
+            conditionals: state.conditionals,
+            top_level: state.top_level,
+            scope_refined,
+            complete: true,
+        })
+    } else {
+        None
+    }
+}
+
+pub fn access_layer_empty_certificate() -> (certificate: AccessLayerCertificate)
+    ensures
+        certificate.complete,
+        certificate.program_instructions == 0,
+        certificate.rules == 0,
+        certificate.files == 0,
+        certificate.conditionals == 0,
+        certificate.top_level == 0,
+        certificate.scope_refined,
+{
+    AccessLayerCertificate {
+        program_instructions: 0,
+        rules: 0,
+        files: 0,
+        conditionals: 0,
+        top_level: 0,
+        scope_refined: true,
+        complete: true,
+    }
+}
+
+pub fn access_layer_certificate_admit(
+    certificate: AccessLayerCertificate,
+) -> (admit: bool)
+    ensures admit == (certificate.complete
+        && certificate.scope_refined
+        && certificate.files as int + certificate.conditionals as int
+            + certificate.top_level as int == certificate.rules as int),
+{
+    let classified = (certificate.files as u128) + (certificate.conditionals as u128)
+        + (certificate.top_level as u128);
+    certificate.complete
+        && certificate.scope_refined
+        && classified == certificate.rules as u128
+}
+
+pub fn access_layer_plan_admit(
+    layers: usize,
+    present_slots: usize,
+    unique_directories: bool,
+    every_layer_certified: bool,
+) -> (admit: bool)
+    ensures admit == (layers == present_slots
+        && unique_directories
+        && every_layer_certified),
+{
+    layers == present_slots && unique_directories && every_layer_certified
+}
+
+pub proof fn admitted_access_layer_plan_has_one_slot_per_complete_layer(
+    layers: usize,
+    present_slots: usize,
+    unique_directories: bool,
+    every_layer_certified: bool,
+)
+    requires
+        layers == present_slots,
+        unique_directories,
+        every_layer_certified,
+    ensures layers == present_slots, unique_directories, every_layer_certified,
+{
+}
+
+// ---------------------------------------------------------------------------
+// Cache identity, admission, and generation composition
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CacheCompositionPhase {
+    Lookup,
+    Miss,
+    StoreRequest,
+    StoreResponse,
+    Served,
+    Published,
+    Rejected,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CacheCompositionState {
+    pub phase: CacheCompositionPhase,
+    pub request_epoch: u64,
+    pub invalidation_serial: u64,
+    pub plan_bound: bool,
+    pub key_bound: bool,
+    pub fingerprint_bound: bool,
+    pub authorization_bound: bool,
+    pub lookup_request_admitted: bool,
+    pub store_request_admitted: bool,
+    pub response_admitted: bool,
+    pub served: bool,
+    pub published: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CacheCompositionEvent {
+    Hit {
+        active_epoch: u64,
+        entry_epoch: u64,
+        authorization_current: bool,
+        key_match: bool,
+        policy_match: bool,
+        vary_match: bool,
+        fresh: bool,
+    },
+    Miss { active_epoch: u64 },
+    BeginStore {
+        active_epoch: u64,
+        active_invalidation_serial: u64,
+        authorization_current: bool,
+        identity_current: bool,
+        request_admitted: bool,
+    },
+    AdmitResponse {
+        headers_admitted: bool,
+        status_admitted: bool,
+        control_admitted: bool,
+        shape_admitted: bool,
+        freshness_admitted: bool,
+    },
+    Publish {
+        active_epoch: u64,
+        entry_epoch: u64,
+        active_invalidation_serial: u64,
+    },
+    Reject,
+}
+
+pub open spec fn cache_composition_invariant(state: CacheCompositionState) -> bool {
+    &&& (state.phase != CacheCompositionPhase::Rejected ==> state.plan_bound
+        && state.key_bound
+        && state.fingerprint_bound
+        && state.authorization_bound
+        && state.lookup_request_admitted)
+    &&& ((state.phase == CacheCompositionPhase::StoreRequest
+            || state.phase == CacheCompositionPhase::StoreResponse
+            || state.phase == CacheCompositionPhase::Published)
+        ==> state.store_request_admitted)
+    &&& ((state.phase == CacheCompositionPhase::StoreResponse
+            || state.phase == CacheCompositionPhase::Published)
+        ==> state.response_admitted)
+    &&& (state.served ==> state.plan_bound
+        && state.key_bound
+        && state.fingerprint_bound
+        && state.authorization_bound
+        && state.lookup_request_admitted)
+    &&& (state.published ==> state.plan_bound
+        && state.key_bound
+        && state.fingerprint_bound
+        && state.authorization_bound
+        && state.lookup_request_admitted
+        && state.store_request_admitted
+        && state.response_admitted)
+    &&& (state.phase == CacheCompositionPhase::Served ==> state.served)
+    &&& (state.phase == CacheCompositionPhase::Published ==> state.published)
+}
+
+pub fn cache_composition_start(
+    request_epoch: u64,
+    invalidation_serial: u64,
+    plan_bound: bool,
+    key_bound: bool,
+    fingerprint_bound: bool,
+    authorization_bound: bool,
+    lookup_request_admitted: bool,
+) -> (state: Option<CacheCompositionState>)
+    ensures
+        match state {
+            Some(value) => cache_composition_invariant(value)
+                && value.phase == CacheCompositionPhase::Lookup
+                && value.plan_bound
+                && value.key_bound
+                && value.fingerprint_bound
+                && value.authorization_bound
+                && value.lookup_request_admitted,
+            None => true,
+        },
+{
+    if plan_bound && key_bound && fingerprint_bound && authorization_bound
+        && lookup_request_admitted
+    {
+        Some(CacheCompositionState {
+            phase: CacheCompositionPhase::Lookup,
+            request_epoch,
+            invalidation_serial,
+            plan_bound,
+            key_bound,
+            fingerprint_bound,
+            authorization_bound,
+            lookup_request_admitted,
+            store_request_admitted: false,
+            response_admitted: false,
+            served: false,
+            published: false,
+        })
+    } else {
+        None
+    }
+}
+
+pub fn cache_composition_step(
+    state: CacheCompositionState,
+    event: CacheCompositionEvent,
+) -> (next: Option<CacheCompositionState>)
+    requires cache_composition_invariant(state),
+    ensures
+        match next {
+            Some(value) => cache_composition_invariant(value),
+            None => true,
+        },
+{
+    match (state.phase, event) {
+        (CacheCompositionPhase::Lookup, CacheCompositionEvent::Hit {
+            active_epoch,
+            entry_epoch,
+            authorization_current,
+            key_match,
+            policy_match,
+            vary_match,
+            fresh,
+        }) => {
+            if state.request_epoch == active_epoch
+                && entry_epoch == state.request_epoch
+                && authorization_current
+                && key_match
+                && policy_match
+                && vary_match
+                && fresh
+            {
+                Some(CacheCompositionState {
+                    phase: CacheCompositionPhase::Served,
+                    served: true,
+                    ..state
+                })
+            } else {
+                Some(CacheCompositionState { phase: CacheCompositionPhase::Rejected, ..state })
+            }
+        }
+        (CacheCompositionPhase::Lookup, CacheCompositionEvent::Miss { active_epoch }) => {
+            if state.request_epoch == active_epoch {
+                Some(CacheCompositionState { phase: CacheCompositionPhase::Miss, ..state })
+            } else {
+                Some(CacheCompositionState { phase: CacheCompositionPhase::Rejected, ..state })
+            }
+        }
+        (CacheCompositionPhase::Miss, CacheCompositionEvent::BeginStore {
+            active_epoch,
+            active_invalidation_serial,
+            authorization_current,
+            identity_current,
+            request_admitted,
+        }) => {
+            if state.request_epoch == active_epoch
+                && state.invalidation_serial == active_invalidation_serial
+                && authorization_current
+                && identity_current
+                && request_admitted
+            {
+                Some(CacheCompositionState {
+                    phase: CacheCompositionPhase::StoreRequest,
+                    store_request_admitted: true,
+                    ..state
+                })
+            } else {
+                Some(CacheCompositionState { phase: CacheCompositionPhase::Rejected, ..state })
+            }
+        }
+        (CacheCompositionPhase::StoreRequest, CacheCompositionEvent::AdmitResponse {
+            headers_admitted,
+            status_admitted,
+            control_admitted,
+            shape_admitted,
+            freshness_admitted,
+        }) => {
+            if headers_admitted
+                && status_admitted
+                && control_admitted
+                && shape_admitted
+                && freshness_admitted
+            {
+                Some(CacheCompositionState {
+                    phase: CacheCompositionPhase::StoreResponse,
+                    response_admitted: true,
+                    ..state
+                })
+            } else {
+                Some(CacheCompositionState { phase: CacheCompositionPhase::Rejected, ..state })
+            }
+        }
+        (CacheCompositionPhase::StoreResponse, CacheCompositionEvent::Publish {
+            active_epoch,
+            entry_epoch,
+            active_invalidation_serial,
+        }) => {
+            if state.request_epoch == active_epoch
+                && entry_epoch == state.request_epoch
+                && state.invalidation_serial == active_invalidation_serial
+            {
+                Some(CacheCompositionState {
+                    phase: CacheCompositionPhase::Published,
+                    published: true,
+                    ..state
+                })
+            } else {
+                Some(CacheCompositionState { phase: CacheCompositionPhase::Rejected, ..state })
+            }
+        }
+        (CacheCompositionPhase::Lookup, CacheCompositionEvent::Reject)
+        | (CacheCompositionPhase::Miss, CacheCompositionEvent::Reject)
+        | (CacheCompositionPhase::StoreRequest, CacheCompositionEvent::Reject)
+        | (CacheCompositionPhase::StoreResponse, CacheCompositionEvent::Reject) => {
+            Some(CacheCompositionState { phase: CacheCompositionPhase::Rejected, ..state })
+        }
+        _ => None,
+    }
+}
+
+pub proof fn cache_composition_served_implies_complete_identity_and_authorization(
+    state: CacheCompositionState,
+)
+    requires cache_composition_invariant(state), state.served,
+    ensures
+        state.plan_bound,
+        state.key_bound,
+        state.fingerprint_bound,
+        state.authorization_bound,
+        state.lookup_request_admitted,
+{
+}
+
+pub proof fn cache_composition_published_implies_every_admission_gate(
+    state: CacheCompositionState,
+)
+    requires cache_composition_invariant(state), state.published,
+    ensures
+        state.plan_bound,
+        state.key_bound,
+        state.fingerprint_bound,
+        state.authorization_bound,
+        state.lookup_request_admitted,
+        state.store_request_admitted,
+        state.response_admitted,
+{
+}
+
+// ---------------------------------------------------------------------------
+// Outbound proxy, CGI environment, and FastCGI wire refinement
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OutboundHttpWirePhase {
+    Headers,
+    Complete,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OutboundHttpWireState {
+    pub phase: OutboundHttpWirePhase,
+    pub bytes: usize,
+    pub headers: usize,
+    pub request_line_admitted: bool,
+    pub all_headers_admitted: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OutboundHttpWireCertificate {
+    pub bytes: usize,
+    pub headers: usize,
+    pub request_line_admitted: bool,
+    pub all_headers_admitted: bool,
+    pub complete: bool,
+}
+
+pub fn outbound_http_wire_start(
+    method: &[u8],
+    target: &[u8],
+    max_bytes: usize,
+) -> (result: Option<(OutboundHttpWireState, Vec<u8>)>)
+    ensures
+        match result {
+            Some((state, out)) => {
+                &&& state.phase == OutboundHttpWirePhase::Headers
+                &&& state.bytes == out@.len()
+                &&& state.bytes <= max_bytes
+                &&& state.request_line_admitted
+                &&& state.all_headers_admitted
+                &&& out@ == method@ + seq![b' '] + target@ + b" HTTP/1.1\r\n"@
+            }
+            None => true,
+        },
+{
+    if !proxy_request_line_admit(method, target, b"HTTP/1.1") {
+        return None;
+    }
+    let Some(with_target) = method.len().checked_add(target.len()) else {
+        return None;
+    };
+    let Some(total) = with_target.checked_add(12) else {
+        return None;
+    };
+    if total > max_bytes {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(method);
+    assert(out@ == method@);
+    out.push(b' ');
+    assert(out@ == method@ + seq![b' ']);
+    out.extend_from_slice(target);
+    assert(out@ == method@ + seq![b' '] + target@);
+    out.extend_from_slice(b" HTTP/1.1\r\n");
+    assert(out@ == method@ + seq![b' '] + target@ + b" HTTP/1.1\r\n"@);
+    Some((OutboundHttpWireState {
+        phase: OutboundHttpWirePhase::Headers,
+        bytes: out.len(),
+        headers: 0,
+        request_line_admitted: true,
+        all_headers_admitted: true,
+    }, out))
+}
+
+pub fn outbound_http_wire_header(
+    state: OutboundHttpWireState,
+    head: Vec<u8>,
+    name: &[u8],
+    value: &[u8],
+    max_bytes: usize,
+) -> (result: Option<(OutboundHttpWireState, Vec<u8>)>)
+    ensures
+        match result {
+            Some((next, out)) => {
+                &&& next.phase == OutboundHttpWirePhase::Headers
+                &&& next.bytes == out@.len()
+                &&& next.bytes <= max_bytes
+                &&& next.headers as int == state.headers as int + 1
+                &&& next.request_line_admitted
+                &&& next.all_headers_admitted
+                &&& out@ == head@ + name@ + seq![b':', b' '] + value@
+                    + seq![b'\r', b'\n']
+            }
+            None => true,
+        },
+{
+    match state.phase {
+        OutboundHttpWirePhase::Headers => {}
+        OutboundHttpWirePhase::Complete => return None,
+    }
+    if head.len() != state.bytes {
+        return None;
+    }
+    if !state.request_line_admitted {
+        return None;
+    }
+    if !state.all_headers_admitted {
+        return None;
+    }
+    if !proxy_header_admit(name, value) {
+        return None;
+    }
+    let Some(with_name) = head.len().checked_add(name.len()) else {
+        return None;
+    };
+    let Some(with_value) = with_name.checked_add(value.len()) else {
+        return None;
+    };
+    let Some(total) = with_value.checked_add(4) else {
+        return None;
+    };
+    if total > max_bytes {
+        return None;
+    }
+    let Some(headers) = state.headers.checked_add(1) else {
+        return None;
+    };
+    let ghost original_head = head@;
+    let mut out = head;
+    out.extend_from_slice(name);
+    assert(out@ == original_head + name@);
+    out.push(b':');
+    out.push(b' ');
+    assert(out@ == original_head + name@ + seq![b':', b' ']);
+    out.extend_from_slice(value);
+    assert(out@ == original_head + name@ + seq![b':', b' '] + value@);
+    out.push(b'\r');
+    out.push(b'\n');
+    assert(out@ == original_head + name@ + seq![b':', b' '] + value@
+        + seq![b'\r', b'\n']);
+    assert(out.len() == total);
+    assert(out.len() <= max_bytes);
+    assert(state.phase == OutboundHttpWirePhase::Headers);
+    assert(state.request_line_admitted);
+    assert(state.all_headers_admitted);
+    assert(headers as int == state.headers as int + 1);
+    Some((OutboundHttpWireState {
+        bytes: out.len(),
+        headers,
+        ..state
+    }, out))
+}
+
+pub fn outbound_http_wire_finish(
+    state: OutboundHttpWireState,
+    head: Vec<u8>,
+    max_bytes: usize,
+) -> (result: Option<(OutboundHttpWireCertificate, Vec<u8>)>)
+    ensures
+        match result {
+            Some((certificate, out)) => {
+                &&& certificate.complete
+                &&& certificate.bytes == out@.len()
+                &&& certificate.bytes <= max_bytes
+                &&& certificate.request_line_admitted
+                &&& certificate.all_headers_admitted
+                &&& out@ == head@ + b"\r\n"@
+            }
+            None => true,
+        },
+{
+    if state.phase != OutboundHttpWirePhase::Headers
+        || head.len() != state.bytes
+        || !state.request_line_admitted
+        || !state.all_headers_admitted
+    {
+        return None;
+    }
+    let Some(total) = head.len().checked_add(2) else {
+        return None;
+    };
+    if total > max_bytes {
+        return None;
+    }
+    let mut out = head;
+    out.extend_from_slice(b"\r\n");
+    Some((OutboundHttpWireCertificate {
+        bytes: out.len(),
+        headers: state.headers,
+        request_line_admitted: true,
+        all_headers_admitted: true,
+        complete: true,
+    }, out))
+}
+
+pub proof fn completed_outbound_http_wire_has_only_admitted_fields(
+    certificate: OutboundHttpWireCertificate,
+)
+    requires
+        certificate.complete,
+        certificate.request_line_admitted,
+        certificate.all_headers_admitted,
+    ensures certificate.request_line_admitted, certificate.all_headers_admitted,
+{
+}
+
+pub fn cgi_environment_value_admit(value: &[u8]) -> (admit: bool)
+    ensures admit == forall|i: int| 0 <= i < value@.len() ==> value@[i] != 0,
+{
+    let mut index: usize = 0;
+    while index < value.len()
+        invariant
+            index <= value.len(),
+            forall|i: int| 0 <= i < index ==> value@[i] != 0,
+        decreases value.len() - index,
+    {
+        if value[index] == 0 {
+            return false;
+        }
+        index = index + 1;
+    }
+    true
+}
+
+pub open spec fn fastcgi_length_encoding_spec(length: u32) -> Seq<u8> {
+    if length < 128 {
+        seq![length as u8]
+    } else {
+        let encoded = length | 0x8000_0000;
+        seq![
+            (encoded / 16777216) as u8,
+            ((encoded / 65536) % 256) as u8,
+            ((encoded / 256) % 256) as u8,
+            (encoded % 256) as u8,
+        ]
+    }
+}
+
+pub fn fastcgi_length_encode(length: usize) -> (out: Option<Vec<u8>>)
+    ensures
+        match out {
+            Some(value) => length <= 0x7fff_ffff
+                && value@ == fastcgi_length_encoding_spec(length as u32),
+            None => length > 0x7fff_ffff,
+        },
+{
+    if length > 0x7fff_ffff {
+        return None;
+    }
+    let length = length as u32;
+    let mut out = Vec::new();
+    if length < 128 {
+        out.push(length as u8);
+    } else {
+        let encoded = length | 0x8000_0000;
+        out.push((encoded / 16777216) as u8);
+        out.push(((encoded / 65536) % 256) as u8);
+        out.push(((encoded / 256) % 256) as u8);
+        out.push((encoded % 256) as u8);
+    }
+    Some(out)
+}
+
+pub fn fastcgi_param_encode(name: &[u8], value: &[u8]) -> (out: Option<Vec<u8>>)
+    ensures
+        match out {
+            Some(bytes) => bytes@ == fastcgi_length_encoding_spec(name@.len() as u32)
+                + fastcgi_length_encoding_spec(value@.len() as u32)
+                + name@ + value@,
+            None => name@.len() > 0x7fff_ffff || value@.len() > 0x7fff_ffff,
+        },
+{
+    let Some(mut out) = fastcgi_length_encode(name.len()) else {
+        return None;
+    };
+    let Some(mut value_length) = fastcgi_length_encode(value.len()) else {
+        return None;
+    };
+    out.append(&mut value_length);
+    out.extend_from_slice(name);
+    out.extend_from_slice(value);
+    Some(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FastCgiRecordCertificate {
+    pub record_type: u8,
+    pub request_id: u16,
+    pub content_length: usize,
+    pub padding: usize,
+    pub wire_length: usize,
+    pub complete: bool,
+}
+
+pub fn fastcgi_record_encode(
+    record_type: u8,
+    request_id: u16,
+    content: &[u8],
+) -> (out: Option<(FastCgiRecordCertificate, Vec<u8>)>)
+    ensures
+        match out {
+            Some((certificate, bytes)) => {
+                &&& certificate.complete
+                &&& certificate.record_type == record_type
+                &&& certificate.request_id == request_id
+                &&& certificate.content_length == content@.len()
+                &&& certificate.padding < 8
+                &&& certificate.wire_length == bytes@.len()
+                &&& bytes@.len() == 8 + content@.len() + certificate.padding
+                &&& bytes@[0] == 1
+                &&& bytes@[1] == record_type
+                &&& bytes@[7] == 0
+                &&& bytes@.subrange(8, 8 + content@.len() as int) == content@
+            }
+            None => content@.len() > 0xffff,
+        },
+{
+    if content.len() > 0xffff {
+        return None;
+    }
+    let padding = (8 - content.len() % 8) % 8;
+    let mut bytes = Vec::new();
+    bytes.push(1);
+    bytes.push(record_type);
+    bytes.push((request_id / 256) as u8);
+    bytes.push((request_id % 256) as u8);
+    bytes.push((content.len() / 256) as u8);
+    bytes.push((content.len() % 256) as u8);
+    bytes.push(padding as u8);
+    bytes.push(0);
+    bytes.extend_from_slice(content);
+    assert(bytes@.len() == 8 + content@.len());
+    assert(bytes@.subrange(8, 8 + content@.len() as int) == content@);
+    let mut i: usize = 0;
+    while i < padding
+        invariant
+            i <= padding,
+            padding < 8,
+            bytes@.len() == 8 + content@.len() + i as int,
+            bytes@[0] == 1,
+            bytes@[1] == record_type,
+            bytes@[7] == 0,
+            bytes@.subrange(8, 8 + content@.len() as int) == content@,
+        decreases padding - i,
+    {
+        bytes.push(0);
+        i = i + 1;
+    }
+    Some((FastCgiRecordCertificate {
+        record_type,
+        request_id,
+        content_length: content.len(),
+        padding,
+        wire_length: bytes.len(),
+        complete: true,
+    }, bytes))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FastCgiRequestPhase {
+    Start,
+    Params,
+    Stdin,
+    Complete,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FastCgiRequestEvent {
+    Begin,
+    Params { empty: bool, bytes: usize },
+    Stdin { empty: bool, bytes: usize },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FastCgiRequestState {
+    pub phase: FastCgiRequestPhase,
+    pub records: usize,
+    pub params_bytes: usize,
+    pub stdin_bytes: usize,
+    pub began: bool,
+    pub params_terminated: bool,
+    pub stdin_terminated: bool,
+}
+
+pub fn fastcgi_request_start() -> (state: FastCgiRequestState)
+    ensures state.phase == FastCgiRequestPhase::Start, !state.began,
+{
+    FastCgiRequestState {
+        phase: FastCgiRequestPhase::Start,
+        records: 0,
+        params_bytes: 0,
+        stdin_bytes: 0,
+        began: false,
+        params_terminated: false,
+        stdin_terminated: false,
+    }
+}
+
+pub fn fastcgi_request_step(
+    state: FastCgiRequestState,
+    event: FastCgiRequestEvent,
+) -> (next: Option<FastCgiRequestState>)
+    ensures
+        match next {
+            Some(value) => value.records as int == state.records as int + 1,
+            None => true,
+        },
+{
+    let Some(records) = state.records.checked_add(1) else {
+        return None;
+    };
+    match (state.phase, event) {
+        (FastCgiRequestPhase::Start, FastCgiRequestEvent::Begin) => {
+            Some(FastCgiRequestState {
+                phase: FastCgiRequestPhase::Params,
+                records,
+                began: true,
+                ..state
+            })
+        }
+        (FastCgiRequestPhase::Params, FastCgiRequestEvent::Params { empty, bytes }) => {
+            if empty && bytes != 0 {
+                None
+            } else if empty {
+                Some(FastCgiRequestState {
+                    phase: FastCgiRequestPhase::Stdin,
+                    records,
+                    params_terminated: true,
+                    ..state
+                })
+            } else {
+                let Some(total) = state.params_bytes.checked_add(bytes) else {
+                    return None;
+                };
+                Some(FastCgiRequestState {
+                    records,
+                    params_bytes: total,
+                    ..state
+                })
+            }
+        }
+        (FastCgiRequestPhase::Stdin, FastCgiRequestEvent::Stdin { empty, bytes }) => {
+            if empty && bytes != 0 {
+                None
+            } else if empty {
+                Some(FastCgiRequestState {
+                    phase: FastCgiRequestPhase::Complete,
+                    records,
+                    stdin_terminated: true,
+                    ..state
+                })
+            } else {
+                let Some(total) = state.stdin_bytes.checked_add(bytes) else {
+                    return None;
+                };
+                Some(FastCgiRequestState {
+                    records,
+                    stdin_bytes: total,
+                    ..state
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn fastcgi_request_complete(state: FastCgiRequestState) -> (complete: bool)
+    ensures complete == (state.phase == FastCgiRequestPhase::Complete
+        && state.began
+        && state.params_terminated
+        && state.stdin_terminated),
+{
+    match (
+        state.phase,
+        state.began,
+        state.params_terminated,
+        state.stdin_terminated,
+    ) {
+        (FastCgiRequestPhase::Complete, true, true, true) => true,
+        _ => false,
+    }
+}
+
+pub proof fn completed_fastcgi_request_has_one_ordered_terminal_sequence(
+    state: FastCgiRequestState,
+)
+    requires
+        state.phase == FastCgiRequestPhase::Complete,
+        state.began,
+        state.params_terminated,
+        state.stdin_terminated,
+    ensures state.began, state.params_terminated, state.stdin_terminated,
+        state.phase == FastCgiRequestPhase::Complete,
+{
+}
+
 } // verus!

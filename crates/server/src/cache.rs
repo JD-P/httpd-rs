@@ -604,6 +604,17 @@ fn prefix_matches(path: &str, prefix: &str) -> bool {
     false
 }
 
+struct CacheIdentity {
+    key: String,
+    fingerprint: PolicyFingerprint,
+}
+
+impl CacheIdentity {
+    fn new(key: String, fingerprint: PolicyFingerprint) -> Self {
+        Self { key, fingerprint }
+    }
+}
+
 pub struct CacheContext {
     /// Epoch captured when this request's policy/cache plan was compiled.
     /// It must never be replaced with the process-global epoch at completion.
@@ -614,7 +625,7 @@ pub struct CacheContext {
     authorization: crate::access::AuthorizedOutcome,
     /// Fully qualified cache key binding listener, vhost, URL, mapped target
     /// and policy.  Lookup and store must use this exact key.
-    key: String,
+    identity: CacheIdentity,
     /// CGI/FastCGI/custom handlers can observe SERVER_PROTOCOL and
     /// REMOTE_PORT. Static representations cannot, and retaining this bit
     /// keeps their cache entries reusable across client connections.
@@ -623,6 +634,10 @@ pub struct CacheContext {
     /// is verified and is advanced only while the generation barrier gives
     /// lookup/publication a concrete order with reload and invalidation.
     transaction: httpd_rs_verified::CacheTransactionState,
+    /// End-to-end identity/admission certificate composed in parallel with
+    /// the ordering transaction. Publication is impossible until both state
+    /// machines reach their terminal admitted state.
+    composition: httpd_rs_verified::CacheCompositionState,
 }
 
 impl CacheContext {
@@ -654,6 +669,14 @@ impl CacheContext {
             return false;
         };
         self.transaction = next;
+        true
+    }
+
+    fn composition_transition(&mut self, event: httpd_rs_verified::CacheCompositionEvent) -> bool {
+        let Some(next) = httpd_rs_verified::cache_composition_step(self.composition, event) else {
+            return false;
+        };
+        self.composition = next;
         true
     }
 }
@@ -1151,13 +1174,32 @@ pub fn request_scope_with_plan(
     })?;
     let epoch = cfg.cache_epoch();
     let invalidation_serial = current_invalidation_serial();
+    let cache_identity = CacheIdentity::new(key, fingerprint);
+    let composition = httpd_rs_verified::cache_composition_start(
+        epoch,
+        invalidation_serial,
+        plan.admits_consumer(cfg, httpd_rs_verified::RequestPlanConsumer::Cache),
+        true,
+        true,
+        authorization.require_sink(
+            cfg.authorization_generation(),
+            httpd_rs_verified::TransformSink::Cache,
+        ),
+        httpd_rs_verified::cache_lookup_request_admit(
+            matches!(req.method.as_str(), "GET" | "HEAD"),
+            matches!(req.framing, crate::verified::BodyFraming::None),
+            req.body_len() == 0,
+            !request_has_shared_cache_credentials(req),
+        ),
+    )?;
     Some(CacheContext {
         epoch,
         invalidation_serial,
         authorization,
-        key,
+        identity: cache_identity,
         backend_transport_visible,
         transaction: httpd_rs_verified::cache_transaction_start(epoch, invalidation_serial),
+        composition,
     })
 }
 
@@ -1515,7 +1557,7 @@ pub fn lookup_authorized(
     {
         return None;
     }
-    let response = lookup(
+    let hit = lookup_certified(
         cfg,
         vhost,
         req,
@@ -1524,12 +1566,38 @@ pub fn lookup_authorized(
         context.authorization.scope(),
         peer,
         context.authorization.grant(),
-        &context.key,
+        &context.identity.key,
         context.target(),
         context.backend_transport_visible,
         context.epoch,
     );
-    let event = if response.is_some() {
+    let composition_event = if let Some(hit) = &hit {
+        httpd_rs_verified::CacheCompositionEvent::Hit {
+            active_epoch: cfg.cache_epoch(),
+            entry_epoch: hit.entry_epoch,
+            authorization_current,
+            key_match: hit.key_match && hit.fingerprint == context.identity.fingerprint,
+            policy_match: hit.policy_match,
+            vary_match: hit.vary_match,
+            fresh: hit.fresh,
+        }
+    } else {
+        httpd_rs_verified::CacheCompositionEvent::Miss {
+            active_epoch: cfg.cache_epoch(),
+        }
+    };
+    if !context.composition_transition(composition_event) {
+        return None;
+    }
+    let composition_admitted = if hit.is_some() {
+        context.composition.phase == httpd_rs_verified::CacheCompositionPhase::Served
+    } else {
+        context.composition.phase == httpd_rs_verified::CacheCompositionPhase::Miss
+    };
+    if !composition_admitted {
+        return None;
+    }
+    let event = if hit.is_some() {
         httpd_rs_verified::CacheTransactionEvent::Hit {
             active_epoch: cfg.cache_epoch(),
             entry_epoch: context.epoch,
@@ -1544,10 +1612,20 @@ pub fn lookup_authorized(
         return None;
     }
     if context.transaction.phase == httpd_rs_verified::CacheTransactionPhase::Served {
-        response
+        hit.map(|hit| hit.response)
     } else {
         None
     }
+}
+
+struct CertifiedCacheHit {
+    response: Response,
+    fingerprint: PolicyFingerprint,
+    entry_epoch: u64,
+    key_match: bool,
+    policy_match: bool,
+    vary_match: bool,
+    fresh: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1565,6 +1643,38 @@ pub fn lookup(
     backend_transport_visible: bool,
     request_epoch: u64,
 ) -> Option<Response> {
+    lookup_certified(
+        cfg,
+        vhost,
+        req,
+        host,
+        path,
+        scope,
+        peer,
+        grant,
+        cache_key,
+        target,
+        backend_transport_visible,
+        request_epoch,
+    )
+    .map(|hit| hit.response)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lookup_certified(
+    cfg: &Config,
+    vhost: Option<&VHost>,
+    req: &Request,
+    host: &str,
+    path: &str,
+    scope: &Scope,
+    peer: SocketAddr,
+    grant: &AccessGrant,
+    cache_key: &str,
+    target: &std::path::Path,
+    backend_transport_visible: bool,
+    request_epoch: u64,
+) -> Option<CertifiedCacheHit> {
     let active_epoch = cfg.cache_epoch();
     if !httpd_rs_verified::cache_generation_admit(request_epoch, active_epoch) {
         return None;
@@ -1665,6 +1775,21 @@ pub fn lookup(
         }
     }
     let entry = found?;
+    let policy_match = entry.policy == fingerprint;
+    let vary_match = vary_matches(&entry, req);
+    let generation_match = entry.epoch == request_epoch;
+    let fresh = entry.expires > now && request_freshness_allows(request_cache_policy, &entry, now);
+    if !httpd_rs_verified::cache_lookup_admit(
+        true,
+        policy_match,
+        vary_match,
+        generation_match,
+        entry.expires,
+        now,
+    ) || !fresh
+    {
+        return None;
+    }
 
     let mut response = Response::new(entry.status);
     response.headers = entry
@@ -1732,7 +1857,15 @@ pub fn lookup(
     if let Some(resident) = response_resident {
         response.hold_resident(resident);
     }
-    Some(response)
+    Some(CertifiedCacheHit {
+        response,
+        fingerprint,
+        entry_epoch: entry.epoch,
+        key_match: true,
+        policy_match,
+        vary_match,
+        fresh,
+    })
 }
 
 fn cache_control_directives(
@@ -2661,9 +2794,10 @@ pub fn store_authorized(
         epoch,
         invalidation_serial,
         authorization,
-        key,
+        identity,
         backend_transport_visible,
         transaction,
+        composition,
     } = context;
     let path = authorization.identity().selected_url_path();
     let target = authorization
@@ -2680,12 +2814,14 @@ pub fn store_authorized(
         peer,
         resp,
         authorization.grant(),
-        key,
+        &identity.key,
         target,
         *backend_transport_visible,
         *epoch,
         *invalidation_serial,
+        Some(identity.fingerprint),
         Some(transaction),
+        Some(composition),
     );
     if context.transaction.phase == httpd_rs_verified::CacheTransactionPhase::Store {
         let _ = context.transition(httpd_rs_verified::CacheTransactionEvent::Abandon);
@@ -2724,6 +2860,8 @@ pub fn store(
         request_epoch,
         current_invalidation_serial(),
         None,
+        None,
+        None,
     );
 }
 
@@ -2743,7 +2881,9 @@ fn store_inner(
     backend_transport_visible: bool,
     request_epoch: u64,
     request_invalidation_serial: u64,
+    expected_fingerprint: Option<PolicyFingerprint>,
     mut transaction: Option<&mut httpd_rs_verified::CacheTransactionState>,
+    mut composition: Option<&mut httpd_rs_verified::CacheCompositionState>,
 ) {
     if !httpd_rs_verified::cache_generation_admit(request_epoch, cfg.cache_epoch()) {
         return;
@@ -2753,18 +2893,21 @@ fn store_inner(
     }
     // A local ErrorDocument marks the response itself ineligible before this
     // boundary. Response-local provenance cannot bleed between async tasks.
-    if !resp.shared_cache_eligible() || !crate::http::response_headers_valid(resp) {
+    let response_base_admitted =
+        resp.shared_cache_eligible() && crate::http::response_headers_valid(resp);
+    if !response_base_admitted {
         return;
     }
     let fingerprint = cache_policy_fingerprint(scope, req, peer, target, backend_transport_visible);
     let Some(path_identity) = crate::request_plan::DecodedUrlPath::from_canonical(path) else {
         return;
     };
-    if !grant.require_sink(
+    let authorization_current = grant.require_sink(
         cfg.authorization_generation(),
         &crate::access::ResourceKey::cache_policy(vhost, req, host, &path_identity, fingerprint),
         httpd_rs_verified::TransformSink::Cache,
-    ) {
+    );
+    if !authorization_current {
         return;
     }
     // Credentialed responses are never placed in the shared cache.  The
@@ -2774,22 +2917,44 @@ fn store_inner(
         return;
     };
     let credential_free = !request_has_shared_cache_credentials(req);
-    if !httpd_rs_verified::cache_store_request_admit(
+    let request_admitted = httpd_rs_verified::cache_store_request_admit(
         req.method == "GET",
         matches!(req.framing, crate::verified::BodyFraming::None),
         req.body_len() == 0,
         credential_free,
         !request_cache_policy.no_store,
-    ) {
+    );
+    if !request_admitted {
         return;
     }
-    if !httpd_rs_verified::cache_store_status_admit(resp.status) {
+    if let Some(composition) = composition.as_deref_mut() {
+        let Some(next) = httpd_rs_verified::cache_composition_step(
+            *composition,
+            httpd_rs_verified::CacheCompositionEvent::BeginStore {
+                active_epoch: cfg.cache_epoch(),
+                active_invalidation_serial: current_invalidation_serial(),
+                authorization_current,
+                identity_current: expected_fingerprint == Some(fingerprint),
+                request_admitted,
+            },
+        ) else {
+            return;
+        };
+        *composition = next;
+        if next.phase != httpd_rs_verified::CacheCompositionPhase::StoreRequest {
+            return;
+        }
+    }
+    let status_admitted = httpd_rs_verified::cache_store_status_admit(resp.status);
+    if !status_admitted {
         return;
     }
     let Ok(header_sanitizer) = crate::http::ResponseHeaderSanitizer::from_response(resp) else {
         return;
     };
-    if header_sanitizer.nominates_framing() || header_sanitizer.nominates_end_to_end() {
+    let nominations_admitted =
+        !header_sanitizer.nominates_framing() && !header_sanitizer.nominates_end_to_end();
+    if !nominations_admitted {
         return;
     }
     let response_headers: Vec<(String, Vec<u8>)> = resp
@@ -2798,7 +2963,8 @@ fn store_inner(
         .filter(|(name, _)| !header_sanitizer.is_hop_by_hop(name))
         .map(|(n, v)| (n.to_string(), v.clone()))
         .collect();
-    if !cache_metadata_singletons_valid(&response_headers) {
+    let metadata_admitted = cache_metadata_singletons_valid(&response_headers);
+    if !metadata_admitted {
         return;
     }
     let Ok(directives) = cache_control_directives(&response_headers) else {
@@ -2807,14 +2973,15 @@ fn store_inner(
     let no_store = directives.iter().any(|d| d.name == "no-store");
     let no_cache = directives.iter().any(|d| d.name == "no-cache");
     let private = directives.iter().any(|d| d.name == "private");
-    if !httpd_rs_verified::cache_store_control_admit(
+    let control_admitted = httpd_rs_verified::cache_store_control_admit(
         no_store,
         no_cache,
         private,
         cfg.cache.store_no_store,
         cfg.cache.ignore_cache_control,
         cfg.cache.store_private,
-    ) {
+    );
+    if !control_admitted {
         return;
     }
     let set_cookie = header(&response_headers, "set-cookie").is_some();
@@ -2841,15 +3008,37 @@ fn store_inner(
     };
     let size_ok = body.len() as u64 <= cfg.cache.max_file_size
         && (body.len() as u64) >= cfg.cache.min_file_size;
-    if !httpd_rs_verified::cache_store_shape_admit(set_cookie, false, size_ok) {
+    let shape_admitted = httpd_rs_verified::cache_store_shape_admit(set_cookie, false, size_ok);
+    if !shape_admitted {
         return;
     }
     let now = unix_now();
     let Some((ttl, response_age)) = freshness_and_age(&cfg.cache, &response_headers, now) else {
         return;
     };
-    if !httpd_rs_verified::cache_store_ttl_admit(ttl) {
+    let freshness_admitted = httpd_rs_verified::cache_store_ttl_admit(ttl);
+    if !freshness_admitted {
         return;
+    }
+    if let Some(composition) = composition.as_deref_mut() {
+        let Some(next) = httpd_rs_verified::cache_composition_step(
+            *composition,
+            httpd_rs_verified::CacheCompositionEvent::AdmitResponse {
+                headers_admitted: response_base_admitted
+                    && nominations_admitted
+                    && metadata_admitted,
+                status_admitted,
+                control_admitted,
+                shape_admitted,
+                freshness_admitted,
+            },
+        ) else {
+            return;
+        };
+        *composition = next;
+        if next.phase != httpd_rs_verified::CacheCompositionPhase::StoreResponse {
+            return;
+        }
     }
     let mut headers = Vec::new();
     for (name, value) in &response_headers {
@@ -2955,6 +3144,22 @@ fn store_inner(
             return;
         }
         *transaction = next;
+    }
+    if let Some(composition) = composition.as_deref_mut() {
+        let Some(next) = httpd_rs_verified::cache_composition_step(
+            *composition,
+            httpd_rs_verified::CacheCompositionEvent::Publish {
+                active_epoch: cfg.cache_epoch(),
+                entry_epoch: entry.epoch,
+                active_invalidation_serial,
+            },
+        ) else {
+            return;
+        };
+        *composition = next;
+        if next.phase != httpd_rs_verified::CacheCompositionPhase::Published {
+            return;
+        }
     }
     disk_store(cfg, &key, &entry);
     insert_memory(cfg, &key, Arc::new(entry));
@@ -3402,12 +3607,22 @@ mod tests {
             epoch: cfg.cache_epoch(),
             invalidation_serial: current_invalidation_serial(),
             authorization,
-            key: key.clone(),
+            identity: CacheIdentity::new(key.clone(), [0; 32]),
             backend_transport_visible: false,
             transaction: httpd_rs_verified::cache_transaction_start(
                 cfg.cache_epoch(),
                 current_invalidation_serial(),
             ),
+            composition: httpd_rs_verified::cache_composition_start(
+                cfg.cache_epoch(),
+                current_invalidation_serial(),
+                true,
+                true,
+                true,
+                true,
+                true,
+            )
+            .unwrap(),
         };
         let peer = "127.0.0.1:12345".parse().unwrap();
 

@@ -28,8 +28,15 @@ pub(crate) struct NginxError {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NginxNodeId {
+    document: u64,
+    ordinal: u64,
+}
+
 #[derive(Debug, Clone)]
 struct Node {
+    id: NginxNodeId,
     name: String,
     args: Vec<String>,
     children: Option<Vec<Node>>,
@@ -42,6 +49,27 @@ pub(crate) struct LoweredNginx {
     pub routes: Vec<Vec<RouteMatcher>>,
     pub warnings: Vec<String>,
     pub admin_inputs: Vec<PathBuf>,
+    pub certificate: httpd_rs_verified::NginxFrontendCertificate,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SourceAggregate {
+    bytes: usize,
+    tokens: usize,
+    parsed_nodes: usize,
+    expanded_includes: usize,
+}
+
+impl SourceAggregate {
+    #[cfg(test)]
+    fn document(certificate: httpd_rs_verified::NginxDocumentCertificate) -> Self {
+        Self {
+            bytes: certificate.source_bytes,
+            tokens: certificate.source_tokens,
+            parsed_nodes: certificate.nodes,
+            expanded_includes: 0,
+        }
+    }
 }
 
 pub(crate) fn load(
@@ -55,8 +83,10 @@ pub(crate) fn load(
         trust,
         service_uid,
         bytes: 0,
+        source_tokens: 0,
         includes: 0,
         nodes: 0,
+        expanded_include_nodes: 0,
         active_includes: Vec::new(),
         admin_inputs: Vec::new(),
         errors: Vec::new(),
@@ -65,7 +95,25 @@ pub(crate) fn load(
     if !loader.errors.is_empty() {
         return Err(loader.errors);
     }
-    match lower(nodes, &server_root.join("html")) {
+    let final_nodes = count_nodes(&nodes);
+    if !httpd_rs_verified::nginx_include_expansion_admit(
+        loader.nodes,
+        loader.expanded_include_nodes,
+        final_nodes,
+    ) {
+        return Err(vec![NginxError {
+            file: path.display().to_string(),
+            line: 0,
+            message: "nginx include expansion failed its source-accounting certificate".into(),
+        }]);
+    }
+    let source = SourceAggregate {
+        bytes: loader.bytes as usize,
+        tokens: loader.source_tokens,
+        parsed_nodes: loader.nodes,
+        expanded_includes: loader.expanded_include_nodes,
+    };
+    match lower(nodes, &server_root.join("html"), source) {
         Ok(mut lowered) => {
             lowered.admin_inputs = loader.admin_inputs;
             Ok(lowered)
@@ -79,8 +127,10 @@ struct Loader {
     trust: crate::files::AdminFileTrust,
     service_uid: Option<u32>,
     bytes: u64,
+    source_tokens: usize,
     includes: usize,
     nodes: usize,
+    expanded_include_nodes: usize,
     active_includes: Vec<PathBuf>,
     admin_inputs: Vec<PathBuf>,
     errors: Vec<NginxError>,
@@ -144,6 +194,7 @@ impl Loader {
             self.error(path, 0, "too many nginx include files");
             return None;
         }
+        let document_id = self.includes as u64;
         self.includes += 1;
         if !self.register(path, 0) {
             return None;
@@ -180,14 +231,28 @@ impl Loader {
                 return None;
             }
         };
-        let parsed = match Parser::new(text, path).parse() {
-            Ok(nodes) => nodes,
+        let (parsed, certificate) = match Parser::new(text, path, document_id).parse() {
+            Ok(parsed) => parsed,
             Err(error) => {
                 self.errors.push(error);
                 return None;
             }
         };
-        self.nodes = self.nodes.saturating_add(count_nodes(&parsed));
+        if certificate.source_bytes != data.len()
+            || certificate.nodes != count_nodes(&parsed)
+            || !certificate.complete
+        {
+            self.error(path, 0, "nginx parser failed its source-to-AST certificate");
+            return None;
+        }
+        self.source_tokens = match self.source_tokens.checked_add(certificate.source_tokens) {
+            Some(value) => value,
+            None => {
+                self.error(path, 0, "aggregate nginx token count overflow");
+                return None;
+            }
+        };
+        self.nodes = self.nodes.saturating_add(certificate.nodes);
         if self.nodes > MAX_NODES {
             self.error(
                 path,
@@ -211,6 +276,7 @@ impl Loader {
                     );
                     continue;
                 }
+                self.expanded_include_nodes = self.expanded_include_nodes.saturating_add(1);
                 for path in self.include_paths(&node.args[0], &node.loc) {
                     if let Some(mut included) = self.load_file(&path, depth + 1) {
                         output.append(&mut included);
@@ -350,21 +416,29 @@ struct Parser<'a> {
     file: String,
     tokens: Vec<Token>,
     position: usize,
+    document_id: u64,
+    next_node: u64,
 }
 
 impl<'a> Parser<'a> {
-    fn new(text: &'a str, path: &Path) -> Self {
+    fn new(text: &'a str, path: &Path, document_id: u64) -> Self {
         Self {
             text,
             file: path.display().to_string(),
             tokens: Vec::new(),
             position: 0,
+            document_id,
+            next_node: 0,
         }
     }
 
-    fn parse(mut self) -> Result<Vec<Node>, NginxError> {
-        self.tokens = lex(self.text, &self.file)?;
+    fn parse(
+        mut self,
+    ) -> Result<(Vec<Node>, httpd_rs_verified::NginxDocumentCertificate), NginxError> {
+        let (tokens, source_certificate) = lex(self.text, &self.file)?;
+        self.tokens = tokens;
         struct BlockFrame {
+            id: NginxNodeId,
             name: String,
             args: Vec<String>,
             loc: SourceLoc,
@@ -372,9 +446,10 @@ impl<'a> Parser<'a> {
         }
 
         let mut state = httpd_rs_verified::nginx_parse_start();
+        let mut ast_state = httpd_rs_verified::nginx_ast_build_start(source_certificate.tokens);
         let mut nodes = Vec::new();
         let mut frames: Vec<BlockFrame> = Vec::new();
-        let mut directive: Option<(String, Vec<String>, SourceLoc)> = None;
+        let mut directive: Option<(NginxNodeId, String, Vec<String>, SourceLoc)> = None;
         loop {
             let token = self.tokens.get(self.position).cloned();
             let class = match token.as_ref().map(|token| &token.kind) {
@@ -392,7 +467,7 @@ impl<'a> Parser<'a> {
             );
             if step.action == httpd_rs_verified::NginxParseAction::Reject {
                 let line = token.as_ref().map_or_else(
-                    || directive.as_ref().map_or(0, |(_, _, loc)| loc.line),
+                    || directive.as_ref().map_or(0, |(_, _, _, loc)| loc.line),
                     |token| token.line,
                 );
                 let message = match (state.phase, class) {
@@ -424,6 +499,13 @@ impl<'a> Parser<'a> {
                 };
                 return Err(self.error(line, message));
             }
+            ast_state = httpd_rs_verified::nginx_ast_build_step(ast_state, step.action)
+                .ok_or_else(|| {
+                    self.error(
+                        token.as_ref().map_or(0, |token| token.line),
+                        "nginx parser action did not refine the complete token stream",
+                    )
+                })?;
             match step.action {
                 httpd_rs_verified::NginxParseAction::StartDirective => {
                     let Some(Token {
@@ -433,7 +515,16 @@ impl<'a> Parser<'a> {
                     else {
                         unreachable!("verified parser starts only on a word")
                     };
+                    let id = NginxNodeId {
+                        document: self.document_id,
+                        ordinal: self.next_node,
+                    };
+                    self.next_node = self
+                        .next_node
+                        .checked_add(1)
+                        .ok_or_else(|| self.error(line, "nginx AST node identity overflow"))?;
                     directive = Some((
+                        id,
                         name.to_ascii_lowercase(),
                         Vec::new(),
                         SourceLoc {
@@ -454,15 +545,16 @@ impl<'a> Parser<'a> {
                     directive
                         .as_mut()
                         .expect("verified argument state owns a directive")
-                        .1
+                        .2
                         .push(value);
                     self.position += 1;
                 }
                 httpd_rs_verified::NginxParseAction::EmitLeaf => {
-                    let (name, args, loc) = directive
+                    let (id, name, args, loc) = directive
                         .take()
                         .expect("verified leaf state owns a directive");
                     nodes.push(Node {
+                        id,
                         name,
                         args,
                         children: None,
@@ -471,10 +563,11 @@ impl<'a> Parser<'a> {
                     self.position += 1;
                 }
                 httpd_rs_verified::NginxParseAction::OpenBlock => {
-                    let (name, args, loc) = directive
+                    let (id, name, args, loc) = directive
                         .take()
                         .expect("verified block state owns a directive");
                     frames.push(BlockFrame {
+                        id,
                         name,
                         args,
                         loc,
@@ -489,6 +582,7 @@ impl<'a> Parser<'a> {
                     let children = std::mem::take(&mut nodes);
                     nodes = frame.parent;
                     nodes.push(Node {
+                        id: frame.id,
                         name: frame.name,
                         args: frame.args,
                         children: Some(children),
@@ -500,7 +594,20 @@ impl<'a> Parser<'a> {
                     debug_assert!(frames.is_empty());
                     debug_assert!(directive.is_none());
                     debug_assert_eq!(self.position, self.tokens.len());
-                    return Ok(nodes);
+                    let certificate =
+                        httpd_rs_verified::nginx_ast_build_finish(ast_state, source_certificate)
+                            .ok_or_else(|| {
+                                self.error(0, "nginx AST did not cover the complete token stream")
+                            })?;
+                    if certificate.nodes != count_nodes(&nodes)
+                        || certificate.nodes != self.next_node as usize
+                    {
+                        return Err(self.error(
+                            0,
+                            "nginx AST cardinality did not match its source certificate",
+                        ));
+                    }
+                    return Ok((nodes, certificate));
                 }
                 httpd_rs_verified::NginxParseAction::Reject => unreachable!(),
             }
@@ -522,143 +629,65 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn lex(text: &str, file: &str) -> Result<Vec<Token>, NginxError> {
-    let bytes = text.as_bytes();
-    let mut checked_line = 1usize;
-    for byte in bytes {
-        if *byte == b'\n' {
-            checked_line += 1;
-        } else if (*byte < b' ' && !matches!(*byte, b'\t' | b'\r')) || *byte == 0x7f {
+fn lex(
+    text: &str,
+    file: &str,
+) -> Result<(Vec<Token>, httpd_rs_verified::NginxSourceCertificate), NginxError> {
+    let (source_tokens, certificate) = match httpd_rs_verified::nginx_lex_source(
+        text.as_bytes(),
+        MAX_TOKEN_BYTES,
+        MAX_NODES.saturating_mul(8),
+    ) {
+        httpd_rs_verified::NginxSourceResult::Complete {
+            tokens,
+            certificate,
+        } => (tokens, certificate),
+        httpd_rs_verified::NginxSourceResult::Reject(error) => {
+            use httpd_rs_verified::NginxSourceErrorKind as Kind;
+            let message = match error.kind {
+                Kind::ForbiddenControl => {
+                    "nginx configuration contains a forbidden control byte".into()
+                }
+                Kind::TrailingEscape => "trailing escape in nginx token".into(),
+                Kind::UnterminatedQuote => "unterminated quoted nginx token".into(),
+                Kind::TokenTooLong => format!("nginx token exceeds {MAX_TOKEN_BYTES} bytes"),
+                Kind::TooManyTokens => "too many nginx configuration tokens".into(),
+                Kind::EmptyToken => "empty nginx token".into(),
+            };
             return Err(NginxError {
                 file: file.into(),
-                line: checked_line,
-                message: "nginx configuration contains a forbidden control byte".into(),
+                line: error.line,
+                message,
             });
         }
-    }
-    let mut tokens = Vec::new();
-    let mut index = 0usize;
-    let mut line = 1usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            b' ' | b'\t' | b'\r' => index += 1,
-            b'\n' => {
-                line += 1;
-                index += 1;
-            }
-            b'#' => {
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-            }
-            b';' => {
-                tokens.push(Token {
-                    kind: TokenKind::Semi,
-                    line,
-                });
-                index += 1;
-            }
-            b'{' => {
-                tokens.push(Token {
-                    kind: TokenKind::Open,
-                    line,
-                });
-                index += 1;
-            }
-            b'}' => {
-                tokens.push(Token {
-                    kind: TokenKind::Close,
-                    line,
-                });
-                index += 1;
-            }
-            _ => {
-                let start_line = line;
-                let mut word = Vec::new();
-                let mut state = httpd_rs_verified::NginxLexState::Bare;
-                let mut token_started = false;
-                while index < bytes.len() {
-                    let byte = bytes[index];
-                    let step = httpd_rs_verified::nginx_lex_step(
-                        state,
-                        byte,
-                        bytes.get(index + 1).is_some(),
-                    );
-                    match step.action {
-                        httpd_rs_verified::NginxLexAction::Push => {
-                            token_started = true;
-                            if byte == b'\n' {
-                                line += 1;
-                            }
-                            word.push(byte);
-                            index += step.advance as usize;
-                        }
-                        httpd_rs_verified::NginxLexAction::PushNext => {
-                            token_started = true;
-                            word.push(bytes[index + 1]);
-                            index += step.advance as usize;
-                        }
-                        httpd_rs_verified::NginxLexAction::Skip => {
-                            token_started = true;
-                            index += step.advance as usize;
-                        }
-                        httpd_rs_verified::NginxLexAction::Finish => break,
-                        httpd_rs_verified::NginxLexAction::Reject => {
-                            let quoted = state != httpd_rs_verified::NginxLexState::Bare;
-                            return Err(NginxError {
-                                file: file.into(),
-                                line,
-                                message: if quoted {
-                                    "trailing escape in quoted nginx token".into()
-                                } else {
-                                    "trailing escape in nginx token".into()
-                                },
-                            });
-                        }
-                    }
-                    state = step.state;
-                    if word.len() > MAX_TOKEN_BYTES {
-                        return Err(NginxError {
-                            file: file.into(),
-                            line: start_line,
-                            message: format!("nginx token exceeds {MAX_TOKEN_BYTES} bytes"),
-                        });
-                    }
-                }
-                if !httpd_rs_verified::nginx_lex_finish(state) {
-                    return Err(NginxError {
-                        file: file.into(),
-                        line: start_line,
-                        message: "unterminated quoted nginx token".into(),
-                    });
-                }
-                if !token_started {
-                    return Err(NginxError {
-                        file: file.into(),
-                        line: start_line,
-                        message: "empty nginx token".into(),
-                    });
-                }
-                let value = String::from_utf8(word).map_err(|_| NginxError {
+    };
+    let mut tokens = Vec::with_capacity(source_tokens.len());
+    for token in source_tokens {
+        let kind = match token.kind {
+            httpd_rs_verified::NginxSourceTokenKind::Word => {
+                TokenKind::Word(String::from_utf8(token.value).map_err(|_| NginxError {
                     file: file.into(),
-                    line: start_line,
+                    line: token.line,
                     message: "nginx token is not valid UTF-8".into(),
-                })?;
-                tokens.push(Token {
-                    kind: TokenKind::Word(value),
-                    line: start_line,
-                });
+                })?)
             }
-        }
-        if tokens.len() > MAX_NODES.saturating_mul(8) {
-            return Err(NginxError {
-                file: file.into(),
-                line,
-                message: "too many nginx configuration tokens".into(),
-            });
-        }
+            httpd_rs_verified::NginxSourceTokenKind::Semi => TokenKind::Semi,
+            httpd_rs_verified::NginxSourceTokenKind::Open => TokenKind::Open,
+            httpd_rs_verified::NginxSourceTokenKind::Close => TokenKind::Close,
+        };
+        tokens.push(Token {
+            kind,
+            line: token.line,
+        });
     }
-    Ok(tokens)
+    if tokens.len() != certificate.tokens || certificate.input_bytes != text.len() {
+        return Err(NginxError {
+            file: file.into(),
+            line: 0,
+            message: "nginx token projection did not preserve its source certificate".into(),
+        });
+    }
+    Ok((tokens, certificate))
 }
 
 struct Lowerer {
@@ -668,6 +697,9 @@ struct Lowerer {
     errors: Vec<NginxError>,
     listeners: HashSet<String>,
     upstreams: HashSet<String>,
+    claimed_nodes: HashSet<NginxNodeId>,
+    refinement: httpd_rs_verified::NginxLoweringState,
+    source: SourceAggregate,
 }
 
 /// The only source-neutral operations the nginx frontend may emit. Keeping
@@ -729,7 +761,12 @@ fn nginx_ir_operation(name: &str) -> Option<httpd_rs_verified::NginxIrOperation>
     })
 }
 
-fn lower(nodes: Vec<Node>, default_document_root: &Path) -> Result<LoweredNginx, Vec<NginxError>> {
+fn lower(
+    nodes: Vec<Node>,
+    default_document_root: &Path,
+    source: SourceAggregate,
+) -> Result<LoweredNginx, Vec<NginxError>> {
+    let total_nodes = count_nodes(&nodes);
     let mut lowerer = Lowerer {
         events: Vec::new(),
         routes: Vec::new(),
@@ -737,9 +774,13 @@ fn lower(nodes: Vec<Node>, default_document_root: &Path) -> Result<LoweredNginx,
         errors: Vec::new(),
         listeners: HashSet::new(),
         upstreams: HashSet::new(),
+        claimed_nodes: HashSet::new(),
+        refinement: httpd_rs_verified::nginx_lowering_start(total_nodes),
+        source,
     };
     let mut http = None;
     for node in &nodes {
+        lowerer.claim(node);
         match node.name.as_str() {
             "http" => {
                 if http.replace(node).is_some() {
@@ -785,15 +826,80 @@ fn lower(nodes: Vec<Node>, default_document_root: &Path) -> Result<LoweredNginx,
     if !lowerer.errors.is_empty() {
         return Err(lowerer.errors);
     }
+    let route_count = lowerer.routes.iter().map(Vec::len).sum();
+    let certificate = match httpd_rs_verified::nginx_lowering_finish(
+        lowerer.refinement,
+        lowerer.source.bytes,
+        lowerer.source.tokens,
+        lowerer.source.parsed_nodes,
+        lowerer.source.expanded_includes,
+        lowerer.events.len(),
+        route_count,
+        lowerer.routes.len(),
+    ) {
+        Some(certificate) => certificate,
+        None => {
+            return Err(vec![NginxError {
+                file: String::new(),
+                line: 0,
+                message: "nginx lowering did not classify every source AST node and IR event"
+                    .into(),
+            }]);
+        }
+    };
     Ok(LoweredNginx {
         events: lowerer.events,
         routes: lowerer.routes,
         warnings: lowerer.warnings,
         admin_inputs: Vec::new(),
+        certificate,
     })
 }
 
 impl Lowerer {
+    fn claim(&mut self, node: &Node) {
+        let fresh = self.claimed_nodes.insert(node.id.clone());
+        match httpd_rs_verified::nginx_lowering_claim(self.refinement, fresh) {
+            Some(next) => self.refinement = next,
+            None => self.error(
+                node,
+                "nginx AST node was lowered more than once or outside the certified source set",
+            ),
+        }
+    }
+
+    fn emit_section_start(&mut self, node: &Node, name: String, args: Vec<String>) {
+        let Some(next) = httpd_rs_verified::nginx_lowering_emit(
+            self.refinement,
+            httpd_rs_verified::NginxLoweringEventKind::SectionStart,
+        ) else {
+            self.error(node, "nginx IR section-start transition was rejected");
+            return;
+        };
+        self.refinement = next;
+        self.events.push(Event::SectionStart {
+            name,
+            args,
+            loc: node.loc.clone(),
+            active: true,
+            transparent: false,
+        });
+    }
+
+    fn emit_section_end(&mut self, node: &Node) {
+        let Some(next) = httpd_rs_verified::nginx_lowering_emit(
+            self.refinement,
+            httpd_rs_verified::NginxLoweringEventKind::SectionEnd,
+        ) else {
+            self.error(node, "nginx IR section-end transition was rejected");
+            return;
+        };
+        self.refinement = next;
+        self.events.push(Event::SectionEnd {
+            loc: node.loc.clone(),
+        });
+    }
+
     fn error(&mut self, node: &Node, message: impl Into<String>) {
         self.errors.push(NginxError {
             file: node.loc.file.clone(),
@@ -821,6 +927,14 @@ impl Lowerer {
             );
             return;
         }
+        let Some(next) = httpd_rs_verified::nginx_lowering_emit(
+            self.refinement,
+            httpd_rs_verified::NginxLoweringEventKind::Directive,
+        ) else {
+            self.error(node, "nginx IR directive transition was rejected");
+            return;
+        };
+        self.refinement = next;
         self.events.push(Event::Directive {
             name,
             args,
@@ -923,6 +1037,7 @@ impl Lowerer {
             return;
         };
         for child in children {
+            self.claim(child);
             match child.name.as_str() {
                 "worker_connections" => {
                     if child.children.is_some()
@@ -964,18 +1079,37 @@ impl Lowerer {
         for child in children {
             match child.name.as_str() {
                 "server" | "upstream" | "map" => {}
-                "types" => self.lower_types(child),
-                "default_type" if child.args.as_slice() == ["application/octet-stream"] => {}
-                "access_log" => self.lower_access_log(child),
-                "log_format" => self.lower_log_format(child),
-                name if http_operational_noop(name) => self.noop(child),
-                _ => self.lower_policy_directive(child, "/", false, Context::Http),
+                "types" => {
+                    self.claim(child);
+                    self.lower_types(child)
+                }
+                "default_type" if child.args.as_slice() == ["application/octet-stream"] => {
+                    self.claim(child)
+                }
+                "access_log" => {
+                    self.claim(child);
+                    self.lower_access_log(child)
+                }
+                "log_format" => {
+                    self.claim(child);
+                    self.lower_log_format(child)
+                }
+                name if http_operational_noop(name) => {
+                    self.claim(child);
+                    self.noop(child)
+                }
+                _ => {
+                    self.claim(child);
+                    self.lower_policy_directive(child, "/", false, Context::Http)
+                }
             }
         }
         for child in children.iter().filter(|node| node.name == "upstream") {
+            self.claim(child);
             self.lower_upstream(child);
         }
         for child in children.iter().filter(|node| node.name == "map") {
+            self.claim(child);
             self.lower_map(child);
         }
         let mut servers: Vec<_> = children
@@ -1081,6 +1215,7 @@ impl Lowerer {
                 .any(|listen| listen.default_server)
         });
         for server in servers {
+            self.claim(server);
             self.lower_server(server, http_has_headers);
         }
     }
@@ -1095,6 +1230,7 @@ impl Lowerer {
             return;
         };
         for entry in children {
+            self.claim(entry);
             if entry.children.is_some() || entry.args.is_empty() {
                 self.error(entry, "MIME type entries require one or more extensions");
             } else {
@@ -1159,15 +1295,10 @@ impl Lowerer {
             self.error(node, "invalid or duplicate upstream name");
             return;
         }
-        self.events.push(Event::SectionStart {
-            name: "proxy".into(),
-            args: vec![format!("balancer://{name}")],
-            loc: node.loc.clone(),
-            active: true,
-            transparent: false,
-        });
+        self.emit_section_start(node, "proxy".into(), vec![format!("balancer://{name}")]);
         let mut member_count = 0usize;
         for child in node.children.as_deref().unwrap_or_default() {
+            self.claim(child);
             match child.name.as_str() {
                 "server" if child.children.is_none() && child.args.len() == 1 => {
                     let backend = normalize_upstream_backend(&child.args[0]);
@@ -1191,12 +1322,13 @@ impl Lowerer {
         if member_count == 0 {
             self.error(node, "upstream requires at least one valid server");
         }
-        self.events.push(Event::SectionEnd {
-            loc: node.loc.clone(),
-        });
+        self.emit_section_end(node);
     }
 
     fn lower_map(&mut self, node: &Node) {
+        for child in node.children.as_deref().unwrap_or_default() {
+            self.claim(child);
+        }
         let conventional = node.args.as_slice() == ["$http_upgrade", "$connection_upgrade"]
             && node.children.as_deref().is_some_and(|children| {
                 children.len() == 2
@@ -1222,13 +1354,7 @@ impl Lowerer {
             .iter()
             .map(|listen| listen.address.clone())
             .collect();
-        self.events.push(Event::SectionStart {
-            name: "virtualhost".into(),
-            args: listens,
-            loc: node.loc.clone(),
-            active: true,
-            transparent: false,
-        });
+        self.emit_section_start(node, "virtualhost".into(), listens);
         let server_has_headers = node
             .children
             .as_deref()
@@ -1240,6 +1366,9 @@ impl Lowerer {
         }
         let mut server_names = Vec::new();
         for child in node.children.as_deref().unwrap_or_default() {
+            if child.name != "location" {
+                self.claim(child);
+            }
             match child.name.as_str() {
                 "listen" | "location" => {}
                 "server_name" => match normalize_server_names(child) {
@@ -1292,16 +1421,22 @@ impl Lowerer {
             .iter()
             .filter(|child| child.name == "location")
         {
+            self.claim(location);
             self.lower_location(
                 location,
                 &mut route_matchers,
                 inherited_headers || server_has_headers,
             );
         }
-        self.events.push(Event::SectionEnd {
-            loc: node.loc.clone(),
-        });
+        self.emit_section_end(node);
         self.routes.push(route_matchers);
+        match httpd_rs_verified::nginx_lowering_server(self.refinement) {
+            Some(next) => self.refinement = next,
+            None => self.error(
+                node,
+                "nginx server count overflowed the lowering certificate",
+            ),
+        }
     }
 
     fn lower_location(
@@ -1353,17 +1488,19 @@ impl Lowerer {
             .and_then(|child| child.args.first())
             .is_some_and(|value| value == "off");
         routes.push(matcher);
-        self.events.push(Event::SectionStart {
-            name: section.to_ascii_lowercase(),
-            args: vec![path.clone()],
-            loc: node.loc.clone(),
-            active: true,
-            transparent: false,
-        });
+        match httpd_rs_verified::nginx_lowering_route(self.refinement) {
+            Some(next) => self.refinement = next,
+            None => self.error(
+                node,
+                "nginx route count overflowed the lowering certificate",
+            ),
+        }
+        self.emit_section_start(node, section.to_ascii_lowercase(), vec![path.clone()]);
         if inherited_headers && children.iter().any(|child| child.name == "add_header") {
             self.directive(node, "HttpdRsNginxResetHeaders", Vec::new());
         }
         for child in children {
+            self.claim(child);
             match child.name.as_str() {
                 "access_log" => self.lower_access_log(child),
                 "error_log" => self.lower_error_log(child),
@@ -1375,9 +1512,7 @@ impl Lowerer {
                 _ => self.lower_policy_directive(child, &path, route_is_regex, Context::Location),
             }
         }
-        self.events.push(Event::SectionEnd {
-            loc: node.loc.clone(),
-        });
+        self.emit_section_end(node);
     }
 
     fn lower_policy_directive(
@@ -2641,10 +2776,15 @@ pub fn fuzz_nginx_include_tree(data: &[u8]) {
 
 #[cfg(feature = "fuzzing")]
 fn fuzz_nginx_text(text: &str, bytes: &[u8], name: &str) {
-    if let Ok(nodes) = Parser::new(text, Path::new(name)).parse() {
+    if let Ok((nodes, certificate)) = Parser::new(text, Path::new(name), 0).parse() {
         let has_include = nodes_contain_include(&nodes);
-        let first = lower(nodes.clone(), Path::new("/tmp/httpd-rs-nginx-default/html"));
-        let second = lower(nodes, Path::new("/tmp/httpd-rs-nginx-default/html"));
+        let source = SourceAggregate::document(certificate);
+        let first = lower(
+            nodes.clone(),
+            Path::new("/tmp/httpd-rs-nginx-default/html"),
+            source,
+        );
+        let second = lower(nodes, Path::new("/tmp/httpd-rs-nginx-default/html"), source);
         assert_eq!(
             format!("{first:?}"),
             format!("{second:?}"),
@@ -2825,6 +2965,13 @@ fn nodes_contain_include(nodes: &[Node]) -> bool {
 mod tests {
     use super::*;
 
+    fn test_node_id(ordinal: u64) -> NginxNodeId {
+        NginxNodeId {
+            document: 0,
+            ordinal,
+        }
+    }
+
     fn tempdir(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "httpd-rs-nginx-{name}-{}-{}",
@@ -2840,9 +2987,10 @@ mod tests {
 
     #[test]
     fn lexer_and_parser_preserve_quoted_transform_values() {
-        let parsed = Parser::new(
+        let (parsed, _) = Parser::new(
             "http { server { location / { proxy_set_header X-Test '$scheme:$host'; } } }",
             Path::new("nginx.conf"),
+            0,
         )
         .parse()
         .unwrap();
@@ -2859,14 +3007,16 @@ mod tests {
     #[test]
     fn verified_lexer_and_parser_fail_closed_at_their_bounds() {
         for text in ["http { x 'unterminated; }", "http { x trailing\\"] {
-            assert!(Parser::new(text, Path::new("nginx.conf")).parse().is_err());
+            assert!(Parser::new(text, Path::new("nginx.conf"), 0)
+                .parse()
+                .is_err());
         }
 
         let mut nested = String::new();
         for _ in 0..=MAX_BLOCK_DEPTH {
             nested.push_str("block {");
         }
-        assert!(Parser::new(&nested, Path::new("nginx.conf"))
+        assert!(Parser::new(&nested, Path::new("nginx.conf"), 0)
             .parse()
             .unwrap_err()
             .message
@@ -2877,7 +3027,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         let wide = format!("directive {arguments};");
-        assert!(Parser::new(&wide, Path::new("nginx.conf"))
+        assert!(Parser::new(&wide, Path::new("nginx.conf"), 0)
             .parse()
             .unwrap_err()
             .message
@@ -2887,6 +3037,7 @@ mod tests {
     #[test]
     fn lowering_emitter_accepts_only_the_verified_vocabulary_and_arity() {
         let node = Node {
+            id: test_node_id(0),
             name: "test".into(),
             args: Vec::new(),
             children: None,
@@ -2902,6 +3053,14 @@ mod tests {
             errors: Vec::new(),
             listeners: HashSet::new(),
             upstreams: HashSet::new(),
+            claimed_nodes: HashSet::new(),
+            refinement: httpd_rs_verified::nginx_lowering_start(2),
+            source: SourceAggregate {
+                bytes: 0,
+                tokens: 0,
+                parsed_nodes: 2,
+                expanded_includes: 0,
+            },
         };
         lowerer.directive(&node, "RawUnsealedDirective", Vec::new());
         lowerer.directive(
@@ -2914,6 +3073,7 @@ mod tests {
         assert_eq!(lowerer.events.len(), 1);
 
         let protocols = Node {
+            id: test_node_id(1),
             name: "ssl_protocols".into(),
             args: vec!["TLSv1.2".into(), "TLSv1.3".into()],
             children: None,
@@ -2933,6 +3093,7 @@ mod tests {
         let control = Parser::new(
             "events { worker_connections 64; }\nhttp { upstream app { server 127.0.\u{1f}.0.1:9000; } }",
             Path::new("nginx.conf"),
+            0,
         )
         .parse()
         .unwrap_err();
@@ -2942,8 +3103,15 @@ mod tests {
             "events { worker_connections 64; } http { upstream app {} }",
             "events { worker_connections 64; } http { upstream app { server bad@host; } }",
         ] {
-            let nodes = Parser::new(text, Path::new("nginx.conf")).parse().unwrap();
-            let errors = lower(nodes, Path::new("/tmp/httpd-rs-nginx-default/html")).unwrap_err();
+            let (nodes, certificate) = Parser::new(text, Path::new("nginx.conf"), 0)
+                .parse()
+                .unwrap();
+            let errors = lower(
+                nodes,
+                Path::new("/tmp/httpd-rs-nginx-default/html"),
+                SourceAggregate::document(certificate),
+            )
+            .unwrap_err();
             assert!(errors
                 .iter()
                 .any(|error| error.message.contains("at least one valid server")));
@@ -3095,6 +3263,7 @@ mod tests {
     #[test]
     fn location_machine_is_explicit_and_closed() {
         let node = Node {
+            id: test_node_id(0),
             name: "location".into(),
             args: vec!["^~".into(), "/assets/".into()],
             children: Some(Vec::new()),
@@ -3124,13 +3293,19 @@ mod tests {
 
     #[test]
     fn arbitrary_map_is_rejected() {
-        let parsed = Parser::new(
+        let (parsed, certificate) = Parser::new(
             "http { map $x $y { default z; } server {} }",
             Path::new("x"),
+            0,
         )
         .parse()
         .unwrap();
-        let errors = lower(parsed, Path::new("/tmp/httpd-rs-nginx-default/html")).unwrap_err();
+        let errors = lower(
+            parsed,
+            Path::new("/tmp/httpd-rs-nginx-default/html"),
+            SourceAggregate::document(certificate),
+        )
+        .unwrap_err();
         assert!(errors
             .iter()
             .any(|error| error.message.contains("conventional finite")));
@@ -3259,6 +3434,7 @@ mod tests {
         ];
         for (name, args) in samples {
             let node = Node {
+                id: test_node_id(0),
                 name: (*name).into(),
                 args: args.iter().map(|value| (*value).into()).collect(),
                 children: None,
@@ -3282,14 +3458,20 @@ mod tests {
 
     #[test]
     fn process_and_tls_semantics_are_never_silently_ignored() {
-        let parsed = Parser::new(
+        let (parsed, certificate) = Parser::new(
             "env SECRET; load_module modules/example.so; events { worker_connections 64; }\n\
              http { server { listen 127.0.0.1:18080 ssl; ssl_session_cache shared:TLS:1m; } }",
             Path::new("nginx.conf"),
+            0,
         )
         .parse()
         .unwrap();
-        let errors = lower(parsed, Path::new("/tmp/httpd-rs-nginx-default/html")).unwrap_err();
+        let errors = lower(
+            parsed,
+            Path::new("/tmp/httpd-rs-nginx-default/html"),
+            SourceAggregate::document(certificate),
+        )
+        .unwrap_err();
         assert!(errors
             .iter()
             .any(|error| error.message.contains("process or module")));

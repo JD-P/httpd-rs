@@ -15,7 +15,7 @@
 
 use crate::config::{apply_deferred_req, apply_normal_rule_list, Config, Scope, ScopeRule, VHost};
 use crate::http::Request;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -197,6 +197,7 @@ pub struct AccessLayer {
     pub scope: std::sync::Arc<Scope>,
     pub files: Vec<ScopeRule>,
     pub conditionals: Vec<ScopeRule>,
+    pub certificate: crate::verified::AccessLayerCertificate,
 }
 
 /// Evaluate the complete configuration/access-file interleaving.  Access
@@ -289,6 +290,26 @@ pub fn effective_scope_with_layers_and_file_name(
     let mut present = Vec::with_capacity(dirs.len());
     for dir in &dirs {
         present.push(layers.iter().any(|layer| layer.identity.dir == *dir));
+    }
+    let mut seen_layer_dirs = HashSet::with_capacity(layers.len());
+    let unique_directories = layers
+        .iter()
+        .all(|layer| seen_layer_dirs.insert(layer.identity.dir.clone()));
+    let every_layer_certified = layers.iter().all(|layer| {
+        crate::verified::access_layer_certificate_admit(layer.certificate)
+            && layer.files.len() == layer.certificate.files
+            && layer.conditionals.len() == layer.certificate.conditionals
+    });
+    let present_slots = present.iter().filter(|present| **present).count();
+    if !crate::verified::access_layer_plan_admit(
+        layers.len(),
+        present_slots,
+        unique_directories,
+        every_layer_certified,
+    ) {
+        scope.conditional_error = true;
+        let _ = req.charge_policy_work(u64::MAX);
+        return (scope, Vec::new(), Vec::new());
     }
     let mut config_file_layers: Vec<Vec<ScopeRule>> = vec![Vec::new(); dirs.len()];
     let mut access_file_layers: Vec<Vec<ScopeRule>> = vec![Vec::new(); dirs.len()];

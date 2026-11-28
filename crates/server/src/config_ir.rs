@@ -49,8 +49,21 @@ impl ConfigIr {
     pub(crate) fn nginx(
         config: crate::config::Config,
         servers: Vec<Vec<Route<crate::config::Scope>>>,
+        frontend: httpd_rs_verified::NginxFrontendCertificate,
     ) -> Result<Self, String> {
         let source = httpd_rs_verified::ConfigIrSource::Nginx;
+        let routes = servers
+            .iter()
+            .try_fold(0usize, |total, routes| total.checked_add(routes.len()))
+            .ok_or_else(|| "nginx route cardinality overflow".to_string())?;
+        if !httpd_rs_verified::nginx_frontend_publish_admit(
+            frontend,
+            frontend.events,
+            routes,
+            servers.len(),
+        ) {
+            return Err("nginx ConfigIr publication lacks a complete frontend certificate".into());
+        }
         if !config_scope_program_is_refined(&config, source)
             || !servers.iter().flatten().all(|route| {
                 route.policy.merge_refined_for(source) && route.policy.merge_source() == source
@@ -335,6 +348,7 @@ pub struct NginxServerNameTable {
     exact: HashMap<String, Vec<usize>>,
     leading: HashMap<String, Vec<usize>>,
     trailing: HashMap<String, Vec<usize>>,
+    certificate: httpd_rs_verified::NginxServerNameTableCertificate,
 }
 
 fn first_sorted_intersection(left: &[usize], right: &[usize]) -> Option<usize> {
@@ -373,8 +387,12 @@ impl NginxServerNameTable {
         let mut exact: HashMap<String, Vec<usize>> = HashMap::new();
         let mut leading: HashMap<String, Vec<usize>> = HashMap::new();
         let mut trailing: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut classified_names = 0usize;
         for (server, raw_names) in server_names.into_iter().enumerate() {
             for raw in raw_names {
+                classified_names = classified_names
+                    .checked_add(1)
+                    .ok_or_else(|| "nginx server-name cardinality overflow".to_string())?;
                 let name = normalize_nginx_authority(&raw);
                 if let Some(suffix) = name.strip_prefix('*') {
                     let matches = leading.entry(suffix.to_string()).or_default();
@@ -394,15 +412,82 @@ impl NginxServerNameTable {
                 }
             }
         }
+        let forward_complete = source_names.iter().enumerate().all(|(server, names)| {
+            names.iter().all(|raw| {
+                let name = normalize_nginx_authority(raw);
+                if let Some(suffix) = name.strip_prefix('*') {
+                    leading
+                        .get(suffix)
+                        .is_some_and(|members| members.contains(&server))
+                } else if let Some(prefix) = name.strip_suffix('*') {
+                    trailing
+                        .get(prefix)
+                        .is_some_and(|members| members.contains(&server))
+                } else {
+                    exact
+                        .get(&name)
+                        .is_some_and(|members| members.contains(&server))
+                }
+            })
+        });
+        let exact_sound = exact.iter().all(|(key, members)| {
+            members.iter().all(|server| {
+                source_names.get(*server).is_some_and(|names| {
+                    names.iter().any(|raw| {
+                        let name = normalize_nginx_authority(raw);
+                        !name.contains('*') && name == *key
+                    })
+                })
+            })
+        });
+        let leading_sound = leading.iter().all(|(key, members)| {
+            members.iter().all(|server| {
+                source_names.get(*server).is_some_and(|names| {
+                    names.iter().any(|raw| {
+                        normalize_nginx_authority(raw)
+                            .strip_prefix('*')
+                            .is_some_and(|suffix| suffix == key)
+                    })
+                })
+            })
+        });
+        let trailing_sound = trailing.iter().all(|(key, members)| {
+            members.iter().all(|server| {
+                source_names.get(*server).is_some_and(|names| {
+                    names.iter().any(|raw| {
+                        normalize_nginx_authority(raw)
+                            .strip_suffix('*')
+                            .is_some_and(|prefix| prefix == key)
+                    })
+                })
+            })
+        });
+        let lists_strictly_sorted = exact
+            .values()
+            .chain(leading.values())
+            .chain(trailing.values())
+            .all(|members| members.windows(2).all(|pair| pair[0] < pair[1]));
+        let certificate = httpd_rs_verified::nginx_server_name_table_certificate(
+            count,
+            classified_names,
+            forward_complete,
+            exact_sound && leading_sound && trailing_sound,
+            lists_strictly_sorted,
+        )
+        .ok_or_else(|| "nginx server-name table failed its refinement certificate".to_string())?;
         Ok(Self {
             source_names,
             exact,
             leading,
             trailing,
+            certificate,
         })
     }
 
     pub(crate) fn select(&self, candidates: &[usize], host: Option<&str>) -> Option<usize> {
+        if !httpd_rs_verified::nginx_server_name_table_admit(self.certificate) {
+            return None;
+        }
         let default = *candidates.first()?;
         let Some(host) = host else {
             return Some(default);
@@ -586,7 +671,14 @@ impl<T> RouteProgram<T> {
     pub(crate) fn is_refined(&self) -> bool {
         match self {
             Self::Apache => true,
-            Self::Nginx { route_indexes, .. } => route_indexes.iter().all(|index| index.certified),
+            Self::Nginx {
+                route_indexes,
+                server_names,
+                ..
+            } => {
+                route_indexes.iter().all(|index| index.certified)
+                    && httpd_rs_verified::nginx_server_name_table_admit(server_names.certificate)
+            }
         }
     }
 

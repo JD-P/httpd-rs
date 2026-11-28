@@ -245,18 +245,38 @@ pub fn apply_req_deferred_with_root(
                 .file_name()
                 .map(|f| f.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if req.is_some() {
-                for rule in &delta.rules {
-                    if rule.condition.is_some() || rule.branch != ConditionBranch::Normal {
-                        deferred.push(rule.clone());
-                    } else if matches!(
+            let mut layer_files = 0usize;
+            let mut layer_conditionals = 0usize;
+            for rule in &delta.rules {
+                match crate::verified::access_layer_slot(
+                    rule.condition.is_some(),
+                    rule.branch == ConditionBranch::Normal,
+                    matches!(
                         rule.kind,
                         MatchKind::Files(_) | MatchKind::FilesGlob(_) | MatchKind::FilesMatch(_)
-                    ) {
-                        files.push(rule.clone());
+                    ),
+                ) {
+                    crate::verified::AccessLayerSlot::Conditional => {
+                        layer_conditionals += 1;
+                        if req.is_some() {
+                            deferred.push(rule.clone());
+                        }
                     }
+                    crate::verified::AccessLayerSlot::Files => {
+                        layer_files += 1;
+                        if req.is_some() {
+                            files.push(rule.clone());
+                        }
+                    }
+                    crate::verified::AccessLayerSlot::TopLevel => {}
                 }
-            } else {
+            }
+            let certificate =
+                publish_access_layer_certificate(&delta, layer_files, layer_conditionals)?;
+            if !httpd_rs_verified::access_layer_certificate_admit(certificate) {
+                return Err("parsed access layer certificate was not admissible".into());
+            }
+            if req.is_none() {
                 crate::config::apply_rules_config(&delta.rules, scope, fs_path, url_path, &fname);
             }
         }
@@ -494,6 +514,7 @@ fn collect_layers_with_root_inner(
             scope: Arc::new(Scope::for_source(cfg.global.merge_source())),
             files: Vec::new(),
             conditionals: Vec::new(),
+            certificate: httpd_rs_verified::access_layer_empty_certificate(),
         };
         let mut found = false;
         for name in cfg.access_file_names_for(&dir_scope) {
@@ -538,6 +559,11 @@ fn collect_layers_with_root_inner(
             for rule in &parsed.rules {
                 add_layer_rule(&mut layer, rule);
             }
+            layer.certificate = publish_access_layer_certificate(
+                &parsed,
+                layer.files.len(),
+                layer.conditionals.len(),
+            )?;
             found = true;
         }
         if found {
@@ -561,6 +587,21 @@ fn add_layer_rule(layer: &mut crate::policy_ref::AccessLayer, rule: &ScopeRule) 
         crate::verified::AccessLayerSlot::Files => layer.files.push(rule.clone()),
         crate::verified::AccessLayerSlot::TopLevel => {}
     }
+}
+
+fn publish_access_layer_certificate(
+    parsed: &Parsed,
+    actual_files: usize,
+    actual_conditionals: usize,
+) -> Result<httpd_rs_verified::AccessLayerCertificate, String> {
+    httpd_rs_verified::access_layer_refinement_finish(
+        parsed.layer_refinement,
+        true,
+        actual_files,
+        actual_conditionals,
+        parsed.scope.merge_refined_for(parsed.scope.merge_source()),
+    )
+    .ok_or_else(|| "parsed access layer failed its program/rule-slot certificate".into())
 }
 
 /// Diagnostic trace for `--explain`: which access files are present, which
@@ -699,6 +740,7 @@ struct Parsed {
     scope: Arc<Scope>,
     rules: Vec<ScopeRule>,
     instruction_count: usize,
+    layer_refinement: httpd_rs_verified::AccessLayerRefinementState,
     dependency_bytes: usize,
     _dependency_lease: Option<crate::resource::DependencyWorkspaceLease>,
 }
@@ -1177,6 +1219,12 @@ fn parse_access_bytes_inner(
         None,
     )
     .map_err(|e| format!("{}: {e}", path.display()))?;
+    if i != program.instructions.len() {
+        return Err(format!(
+            "{}: access parser stopped before the sealed program ended",
+            path.display()
+        ));
+    }
     if !scope.header_policy.within_limits() {
         return Err(format!(
             "{}: configured response headers exceed the count/byte limit",
@@ -1186,10 +1234,31 @@ fn parse_access_bytes_inner(
     for rule in &mut scope.rewrite_policy.rewrite_rules {
         rule.subject_dir = Some(identity.dir.clone());
     }
+    let mut layer_refinement =
+        httpd_rs_verified::access_layer_refinement_start(program.certificate);
+    for rule in &rules {
+        let (next, _) = httpd_rs_verified::access_layer_refinement_step(
+            layer_refinement,
+            rule.condition.is_some(),
+            rule.branch == ConditionBranch::Normal,
+            matches!(
+                rule.kind,
+                MatchKind::Files(_) | MatchKind::FilesGlob(_) | MatchKind::FilesMatch(_)
+            ),
+        )
+        .ok_or_else(|| {
+            format!(
+                "{}: access rule-slot refinement overflowed or lost its partition invariant",
+                path.display()
+            )
+        })?;
+        layer_refinement = next;
+    }
     Ok(Parsed {
         scope: Arc::new(scope),
         rules,
         instruction_count,
+        layer_refinement,
         dependency_bytes: 0,
         _dependency_lease: None,
     })
@@ -1403,6 +1472,7 @@ fn seal_access_section(
 /// mate for fail-closed, O(1) skipping.
 struct AccessProgram {
     instructions: Box<[AccessInstruction]>,
+    certificate: httpd_rs_verified::AccessProgramCertificate,
 }
 
 impl AccessProgram {
@@ -1415,6 +1485,7 @@ impl AccessProgram {
         let mut instructions = Vec::with_capacity(lines.len());
         let mut stack: Vec<(String, usize)> = Vec::new();
         let mut depth = 0usize;
+        let mut refinement = httpd_rs_verified::access_program_seal_start();
         for (index, line) in lines.iter().enumerate() {
             let line_number = index + 1;
             let line_ir = crate::config_frontend::parse_line(line)
@@ -1442,6 +1513,16 @@ impl AccessProgram {
                         )
                         .expect("unconstrained unknown-directive payload seals")
                     };
+                    refinement = httpd_rs_verified::access_program_seal_step(
+                        refinement,
+                        httpd_rs_verified::AccessProgramItemKind::Directive,
+                        true,
+                        MAX_ACCESS_INSTRUCTIONS_PER_FILE,
+                        MAX_ACCESS_SECTION_DEPTH,
+                    )
+                    .ok_or_else(|| {
+                        format!("line {line_number}: access program certificate rejected directive")
+                    })?;
                     instructions.push(AccessInstruction::Directive {
                         name,
                         payload,
@@ -1470,6 +1551,16 @@ impl AccessProgram {
                             .map_err(|error| format!("line {line_number}: {error}"))?,
                         None => AccessSectionPayload::Unknown,
                     };
+                    refinement = httpd_rs_verified::access_program_seal_step(
+                        refinement,
+                        httpd_rs_verified::AccessProgramItemKind::SectionStart,
+                        true,
+                        MAX_ACCESS_INSTRUCTIONS_PER_FILE,
+                        MAX_ACCESS_SECTION_DEPTH,
+                    )
+                    .ok_or_else(|| {
+                        format!("line {line_number}: access program certificate rejected section")
+                    })?;
                     instructions.push(AccessInstruction::SectionStart {
                         name: name.clone(),
                         payload,
@@ -1493,6 +1584,14 @@ impl AccessProgram {
                             "line {line_number}: closing </{name}> does not match <{open}>"
                         ));
                     }
+                    refinement = httpd_rs_verified::access_program_seal_step(
+                        refinement,
+                        httpd_rs_verified::AccessProgramItemKind::SectionEnd,
+                        true,
+                        MAX_ACCESS_INSTRUCTIONS_PER_FILE,
+                        MAX_ACCESS_SECTION_DEPTH,
+                    )
+                    .ok_or_else(|| format!("line {line_number}: access program certificate rejected closing section"))?;
                     let end = instructions.len();
                     let AccessInstruction::SectionStart {
                         end: matching_end, ..
@@ -1516,8 +1615,15 @@ impl AccessProgram {
             return Err(format!("missing closing </{name}>"));
         }
         debug_assert!(stack.is_empty());
+        let certificate = httpd_rs_verified::access_program_seal_finish(
+            refinement,
+            lines.len(),
+            instructions.len(),
+        )
+        .ok_or_else(|| "access program did not cover every logical source line".to_string())?;
         Ok(AccessProgram {
             instructions: instructions.into_boxed_slice(),
+            certificate,
         })
     }
 }
@@ -5656,6 +5762,7 @@ mod tests {
             scope: Arc::new(Scope::default()),
             files: Vec::new(),
             conditionals: Vec::new(),
+            certificate: httpd_rs_verified::access_layer_empty_certificate(),
         };
         let top = ScopeRule {
             kind: MatchKind::Always,

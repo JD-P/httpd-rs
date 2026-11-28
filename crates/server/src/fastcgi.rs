@@ -42,6 +42,7 @@ const DEFAULT_MAX_FASTCGI_OUTPUT: u64 = 64 * 1024 * 1024;
 const FASTCGI_SPOOL_THRESHOLD: usize = 1024 * 1024;
 const MAX_FASTCGI_RECORDS: u64 = 8192;
 const MAX_FASTCGI_FRAMING_BYTES: u64 = 1024 * 1024;
+const MAX_FASTCGI_PARAMS_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug)]
 enum Transport {
@@ -997,31 +998,24 @@ impl Write for DeadlineStream {
     }
 }
 
+#[cfg(test)]
 fn put_len(out: &mut Vec<u8>, n: usize) {
-    if n < 128 {
-        out.push(n as u8);
-    } else {
-        out.extend_from_slice(&((n as u32) | 0x8000_0000).to_be_bytes());
-    }
+    let encoded = httpd_rs_verified::fastcgi_length_encode(n)
+        .expect("FastCGI length exceeds the protocol's 31-bit limit");
+    out.extend_from_slice(&encoded);
 }
 
+#[cfg(test)]
 fn put_param(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
-    put_len(out, name.len());
-    put_len(out, value.len());
-    out.extend_from_slice(name);
-    out.extend_from_slice(value);
+    let encoded = httpd_rs_verified::fastcgi_param_encode(name, value)
+        .expect("FastCGI parameter exceeds the protocol's 31-bit limit");
+    out.extend_from_slice(&encoded);
 }
 
 fn record(out: &mut Vec<u8>, ty: u8, id: u16, content: &[u8]) {
-    let pad = (8 - content.len() % 8) % 8;
-    out.push(FCGI_VERSION);
-    out.push(ty);
-    out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&(content.len() as u16).to_be_bytes());
-    out.push(pad as u8);
-    out.push(0);
-    out.extend_from_slice(content);
-    out.extend(std::iter::repeat(0).take(pad));
+    let (_, encoded) = httpd_rs_verified::fastcgi_record_encode(ty, id, content)
+        .expect("FastCGI record exceeds the protocol's 16-bit content limit");
+    out.extend_from_slice(&encoded);
 }
 
 fn env_from_base(base: &CgiContext) -> Vec<(OsString, OsString)> {
@@ -1144,37 +1138,115 @@ fn apply_configured_params(
     Ok(())
 }
 
-fn build_params(env: &[(OsString, OsString)]) -> Vec<u8> {
+struct ValidatedFastCgiParams {
+    bytes: Vec<u8>,
+    entries: usize,
+}
+
+fn build_params(env: &[(OsString, OsString)]) -> io::Result<ValidatedFastCgiParams> {
     let mut params = Vec::new();
     for (k, v) in env {
-        put_param(
-            &mut params,
-            k.as_os_str().as_bytes(),
-            v.as_os_str().as_bytes(),
-        );
+        let name = k.as_os_str().as_bytes();
+        let value = v.as_os_str().as_bytes();
+        if name.is_empty()
+            || name.contains(&0)
+            || name.contains(&b'=')
+            || !httpd_rs_verified::cgi_environment_value_admit(value)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid FastCGI environment entry",
+            ));
+        }
+        let encoded = httpd_rs_verified::fastcgi_param_encode(name, value).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FastCGI parameter exceeds the protocol length limit",
+            )
+        })?;
+        let total = params.len().checked_add(encoded.len()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FastCGI parameter size overflow",
+            )
+        })?;
+        if total > MAX_FASTCGI_PARAMS_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FastCGI parameters exceed the request budget",
+            ));
+        }
+        params.extend_from_slice(&encoded);
     }
-    params
+    Ok(ValidatedFastCgiParams {
+        bytes: params,
+        entries: env.len(),
+    })
 }
 
 fn send_request(
     stream: &mut dyn ReadWrite,
-    params: &[u8],
+    params: &ValidatedFastCgiParams,
     body: &mut dyn Read,
     body_is_empty: bool,
 ) -> io::Result<()> {
+    fn advance(
+        state: httpd_rs_verified::FastCgiRequestState,
+        event: httpd_rs_verified::FastCgiRequestEvent,
+    ) -> io::Result<httpd_rs_verified::FastCgiRequestState> {
+        httpd_rs_verified::fastcgi_request_step(state, event).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid FastCGI request serialization order",
+            )
+        })
+    }
+
+    // Retain the entry count as part of the typed parameter envelope; it is
+    // useful audit evidence even though FastCGI transmits a byte stream.
+    let _entry_count = params.entries;
+    let mut state = httpd_rs_verified::fastcgi_request_start();
     let mut out = Vec::new();
     let mut begin = vec![0u8; 8];
     begin[0..2].copy_from_slice(&FCGI_RESPONDER.to_be_bytes());
     record(&mut out, FCGI_BEGIN_REQUEST, 1, &begin);
-    for chunk in params.chunks(60_000) {
+    state = advance(state, httpd_rs_verified::FastCgiRequestEvent::Begin)?;
+    for chunk in params.bytes.chunks(60_000) {
         record(&mut out, FCGI_PARAMS, 1, chunk);
+        state = advance(
+            state,
+            httpd_rs_verified::FastCgiRequestEvent::Params {
+                empty: false,
+                bytes: chunk.len(),
+            },
+        )?;
     }
     record(&mut out, FCGI_PARAMS, 1, &[]);
+    state = advance(
+        state,
+        httpd_rs_verified::FastCgiRequestEvent::Params {
+            empty: true,
+            bytes: 0,
+        },
+    )?;
     if body_is_empty {
         // GET/HEAD and most application requests have no body. Coalesce the
         // terminating STDIN record with BEGIN/PARAMS so they need one backend
         // write and no otherwise-unused 60 KiB body buffer.
         record(&mut out, FCGI_STDIN, 1, &[]);
+        state = advance(
+            state,
+            httpd_rs_verified::FastCgiRequestEvent::Stdin {
+                empty: true,
+                bytes: 0,
+            },
+        )?;
+        if !httpd_rs_verified::fastcgi_request_complete(state) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incomplete FastCGI request serialization",
+            ));
+        }
         return stream.write_all(&out);
     }
     stream.write_all(&out)?;
@@ -1186,10 +1258,30 @@ fn send_request(
         }
         let mut record_bytes = Vec::new();
         record(&mut record_bytes, FCGI_STDIN, 1, &chunk[..n]);
+        state = advance(
+            state,
+            httpd_rs_verified::FastCgiRequestEvent::Stdin {
+                empty: false,
+                bytes: n,
+            },
+        )?;
         stream.write_all(&record_bytes)?;
     }
     let mut end = Vec::new();
     record(&mut end, FCGI_STDIN, 1, &[]);
+    state = advance(
+        state,
+        httpd_rs_verified::FastCgiRequestEvent::Stdin {
+            empty: true,
+            bytes: 0,
+        },
+    )?;
+    if !httpd_rs_verified::fastcgi_request_complete(state) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incomplete FastCGI request serialization",
+        ));
+    }
     stream.write_all(&end)
 }
 
@@ -1741,7 +1833,7 @@ fn execute_inner(
             &mut stable_path,
             base.req.request_scope(),
         )?;
-        let params = build_params(&env);
+        let params = build_params(&env)?;
         if let Some(policy) = policy {
             enforce_stable_fastcgi_path_with_proof(
                 policy,
@@ -3061,28 +3153,40 @@ mod tests {
 
         let mut params = Vec::new();
         put_param(&mut params, b"K", b"V");
-        assert!(!params.is_empty());
+        assert_eq!(params, [1, 1, b'K', b'V']);
         let long_params = build_params(&[(
             OsString::from("k".repeat(200)),
             OsString::from("v".repeat(200)),
-        )]);
-        assert!(long_params.len() > 400);
+        )])
+        .unwrap();
+        assert!(long_params.bytes.len() > 400);
+        assert!(
+            build_params(&[(OsString::from("K"), OsString::from_vec(vec![b'a', 0, b'b']),)])
+                .is_err()
+        );
+        assert!(build_params(&[(
+            OsString::from("K"),
+            OsString::from_vec(vec![b'x'; MAX_FASTCGI_PARAMS_BYTES + 1]),
+        )])
+        .is_err());
 
         let mut sink = Sink(Vec::new());
         let body = vec![b'b'; 130_000];
-        send_request(
-            &mut sink,
-            &vec![b'p'; 130_000],
-            &mut Cursor::new(body.clone()),
-            false,
-        )
-        .unwrap();
+        let params = ValidatedFastCgiParams {
+            bytes: vec![b'p'; 130_000],
+            entries: 1,
+        };
+        send_request(&mut sink, &params, &mut Cursor::new(body.clone()), false).unwrap();
         assert!(sink.0.len() > body.len());
         assert_eq!(sink.0[0], FCGI_VERSION);
         assert!(sink.0.windows(2).any(|w| w == [FCGI_VERSION, FCGI_PARAMS]));
 
         let mut empty_sink = Sink(Vec::new());
-        send_request(&mut empty_sink, b"p", &mut Cursor::new(Vec::new()), true).unwrap();
+        let params = ValidatedFastCgiParams {
+            bytes: b"p".to_vec(),
+            entries: 1,
+        };
+        send_request(&mut empty_sink, &params, &mut Cursor::new(Vec::new()), true).unwrap();
         assert!(empty_sink
             .0
             .windows(8)

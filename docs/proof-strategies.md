@@ -20,13 +20,13 @@ A low score does **not** mean Verus failed to prove the stated formula. It means
 
 ## Inventory summary
 
-The source currently contains **323** explicit proof functions (**305 public**, **18 private lemmas**). **263** have empty proof bodies: SMT discharges them by unfolding definitions and using their preconditions. That is legitimate automation, but it is usually a shallow model-consistency result rather than an end-to-end implementation proof. The crate contains no accepted `assume`, `assume_specification`, or `external_body` escape hatch.
+The source currently contains **331** explicit proof functions (**313 public**, **18 private lemmas**). **271** have empty proof bodies: SMT discharges them by unfolding definitions and using their preconditions. That is legitimate automation, but it is usually a shallow model-consistency result rather than an end-to-end implementation proof. The crate contains no accepted `assume`, `assume_specification`, or `external_body` escape hatch.
 
 | Proof basis | Rows | Default score |
 | --- | ---: | ---: |
-| Definitional SMT consequence | 74 | 4/10 |
+| Definitional SMT consequence | 80 | 4/10 |
 | Finite case split over the model | 90 | 6/10 |
-| Finite-state invariant/case analysis | 65 | 7/10 |
+| Finite-state invariant/case analysis | 67 | 7/10 |
 | HTTP/2 executable state-machine refinement | 19 | 7/10 |
 | Structural induction over a mathematical sequence | 11 | 7/10 |
 | Structural induction plus executable refinement | 12 | 8/10 |
@@ -42,9 +42,9 @@ The source currently contains **323** explicit proof functions (**305 public**, 
 | ---: | ---: |
 | 2/10 | 4 |
 | 3/10 | 4 |
-| 4/10 | 96 |
+| 4/10 | 102 |
 | 6/10 | 90 |
-| 7/10 | 106 |
+| 7/10 | 108 |
 | 8/10 | 23 |
 
 ## Strategy definitions
@@ -395,6 +395,14 @@ The property wording follows the theorem name; the linked source is authoritativ
 | Backend response and wire refinement | [`refined_backend_response_is_safe_to_normalize_and_cache`](../crates/verified/src/lib.rs#L28125) | A backend response certificate has an admitted status and connection disposition, and cache eligibility implies the cacheable disposition. | **Finite case split over the model.** SMT and/or an explicit `match` exhaust the modeled enum/Boolean cases. This is exact for the declared transition or projection, but runtime representation and call-site coverage remain separate obligations. | 6/10 |
 | Backend response and wire refinement | [`response_wire_forbidden_status_never_emits_a_body`](../crates/verified/src/lib.rs#L28338) | Every admitted HEAD or status-suppressed response wire plan selects a suppressed body. | **Finite case split over the model.** SMT and/or an explicit `match` exhaust the modeled enum/Boolean cases. This is exact for the declared transition or projection, but runtime representation and call-site coverage remain separate obligations. | 6/10 |
 | Backend response and wire refinement | [`response_wire_h1_and_h2_preserve_representation_semantics`](../crates/verified/src/lib.rs#L28370) | For the same admitted response facts, HTTP/1.1 and HTTP/2 select the same Content-Length, end-stream fact, and body-suppression decision. | **Finite case split over the model.** SMT and/or an explicit `match` exhaust the modeled enum/Boolean cases. This is exact for the declared transition or projection, but runtime representation and call-site coverage remain separate obligations. | 6/10 |
+| Nginx source-to-AST refinement | [`completed_nginx_source_covers_the_input`](../crates/verified/src/lib.rs#L28723) | A completed whole-document nginx lexer certificate records the exact source-byte and token counts consumed by the production parser. | **Definitional SMT consequence.** The proof body is empty or nearly empty. Verus unfolds a small Boolean/enum specification and SMT proves the stated implication. This checks the model's internal consequence, not that the model is complete or that every runtime caller supplies truthful facts. | 4/10 |
+| Nginx source-to-IR refinement | [`published_nginx_frontend_classified_every_non_include_node`](../crates/verified/src/lib.rs#L29090) | A published nginx frontend certificate accounts for every parsed node exactly once as either an expanded include or a claimed lowering node, and matches the concrete event, route, and server counts. | **Definitional SMT consequence.** The proof body is empty or nearly empty. Verus unfolds a small Boolean/enum specification and SMT proves the stated implication. This checks the model's internal consequence, not that the model is complete or that every runtime caller supplies truthful facts. | 4/10 |
+| Nginx server-name table certification | [`admitted_nginx_server_name_table_is_bidirectionally_complete`](../crates/verified/src/lib.rs#L29174) | An admitted nginx server-name table reports equal source/classified counts, forward coverage, reverse soundness, and strictly ordered candidate lists. | **Definitional SMT consequence.** The proof body is empty or nearly empty. Verus unfolds a small Boolean/enum specification and SMT proves the stated implication. This checks the model's internal consequence, not that the model is complete or that every runtime caller supplies truthful facts. | 4/10 |
+| .htaccess parser-to-fold refinement | [`admitted_access_layer_plan_has_one_slot_per_complete_layer`](../crates/verified/src/lib.rs#L29503) | An admitted access-file plan contains exactly one distinct plan slot for every complete, scope-refined layer. | **Definitional SMT consequence.** The proof body is empty or nearly empty. Verus unfolds a small Boolean/enum specification and SMT proves the stated implication. This checks the model's internal consequence, not that the model is complete or that every runtime caller supplies truthful facts. | 4/10 |
+| Cache end-to-end composition | [`cache_composition_served_implies_complete_identity_and_authorization`](../crates/verified/src/lib.rs#L29771) | A cache response can reach Served only while retaining its exact RequestPlan, key, policy fingerprint, authorization, and lookup-request admission facts. | **Finite-state invariant/case analysis.** The transition relation is a closed enum/record model and Verus proves an invariant, an absorbing state, or a gate-order consequence by exhaustive symbolic cases. Strong within the model; only as strong in production as the executable refinement and event coverage. | 7/10 |
+| Cache end-to-end composition | [`cache_composition_published_implies_every_admission_gate`](../crates/verified/src/lib.rs#L29784) | A cache store can reach Published only after the complete identity, authorization, request, response, epoch, and invalidation gates have all succeeded in order. | **Finite-state invariant/case analysis.** The transition relation is a closed enum/record model and Verus proves an invariant, an absorbing state, or a gate-order consequence by exhaustive symbolic cases. Strong within the model; only as strong in production as the executable refinement and event coverage. | 7/10 |
+| Outbound HTTP request serialization | [`completed_outbound_http_wire_has_only_admitted_fields`](../crates/verified/src/lib.rs#L29996) | A completed outbound HTTP/1 request head retains an admitted request line and admitted header fields; the executable builder postconditions bind those facts to the exact bytes. | **Definitional SMT consequence.** The proof body is empty or nearly empty. Verus unfolds a small Boolean/enum specification and SMT proves the stated implication. This checks the model's internal consequence, not that the model is complete or that every runtime caller supplies truthful facts. | 4/10 |
+| FastCGI request serialization | [`completed_fastcgi_request_has_one_ordered_terminal_sequence`](../crates/verified/src/lib.rs#L30284) | A completed FastCGI request has passed Begin, the empty PARAMS terminator, and the empty STDIN terminator in that order. | **Definitional SMT consequence.** The proof body is empty or nearly empty. Verus unfolds a small Boolean/enum specification and SMT proves the stated implication. This checks the model's internal consequence, not that the model is complete or that every runtime caller supplies truthful facts. | 4/10 |
 
 ## What this inventory does not prove
 

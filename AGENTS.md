@@ -329,7 +329,7 @@ The security kernels live in `crates/verified` and are checked with Verus:
 cargo verus verify -p httpd-rs-verified
 ```
 
-Current result: **1189 verified functions, 0 errors** (percent-decoding,
+Current result: **1265 verified functions, 0 errors** (percent-decoding,
 URI path canonicalization, request-head parsing and body framing, header-value
 sanitization, token validation, proxy request-line/header admission, byte-range
 arithmetic, the mmap/CGI protocol bounds, the lazy request-body/dispatch/output
@@ -351,7 +351,11 @@ quote/escape/tag state machines, bounded argument schemas, line-kind IR and
 sealed section-context transitions, rewrite backreference encoding
 and filesystem-target admission, and the configuration access-plan,
 the complete 11-component policy-compilation fold, the generation-linearized
-cache transaction machine, unified move-only resource-lease ownership,
+cache transaction machine and composed plan/key/fingerprint/authorization/
+admission certificate, the whole-source nginx lexer-to-AST-to-IR accounting
+chain and bidirectionally certified server-name table, sealed `.htaccess`
+program/layer/interleave refinement, exact outbound HTTP/FastCGI serializers
+and byte-preserving CGI environment gate, unified move-only resource-lease ownership,
 hierarchical lease resize/rebind/release counter-vector conservation, exact
 PCRE source-event accounting, expression-parser cursor progress and the
 iterative-fnmatch refinement, authorization tree/list
@@ -442,12 +446,12 @@ python3 tests/verification_status.py
 python3 tests/verification_status.py --run-verus   # include the Verus gate
 ```
 
-Current ledger: **72.5% weighted obligations**, **6/6 proof debt**,
+Current ledger: **74.0% weighted obligations**, **6/6 proof debt**,
 **11/11 grant-required sinks**, **11/11 path-target-bound sinks**, **6/11
 inode-bound sinks**, **3/11 backend-target-bound sinks**, **3/11
 policy-key-bound sinks**, **0 partially bound sinks**, **0 unexplained replay
 failures**, **109 adversarial replay cases** covering the findings classes,
-and **1189 Verus functions with 0 errors** (including the I3 fast-path
+and **1265 Verus functions with 0 errors** (including the I3 fast-path
 prefilter, I14 first-match, the pass-4 I35–I42 alias/limit/CGI/spool/cache/
 expression dispositions, the pass-5 I43–I46 RequireNone/vhost/canonical-peer
 kernels, the pass-6 I47–I49 access-walk/alias-root/cache-target kernels, the
@@ -728,7 +732,7 @@ current instrumented suite is 691 Rust library tests, 8 CLI unit tests, 31 Rust
 integration/property tests, 168 conformance tests and 333 fixed configuration
 cases. The module-by-module reason for the remaining debt and the intended test
 mechanism for each major module are tracked in `docs/coverage-debt.md`.
-The separate Verus gate proves 1189 functions with 0 errors; proof-only code is
+The separate Verus gate proves 1265 functions with 0 errors; proof-only code is
 measured by that gate rather than runtime line coverage.
 
 Real-application integration lives under [`tests/deployments`](tests/deployments/README.md).
