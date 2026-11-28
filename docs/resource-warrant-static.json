@@ -40076,10 +40076,10 @@
         "request_resource_effect_closure",
         "terminal_sink_gate"
       ],
-      "code": "scope: Arc::new(Scope::default()),",
+      "code": "scope: Arc::new(Scope::for_source(cfg.global.merge_source())),",
       "effect": "heap-allocation",
       "function": "collect_layers_with_root_inner",
-      "id": "bb6d250443550126dc3c",
+      "id": "ab5b39469195db40614a",
       "path": "crates/server/src/htaccess.rs",
       "status": "review-required"
     },
@@ -59690,6 +59690,28 @@
         "request_resource_effect_closure",
         "terminal_sink_gate"
       ],
+      "code": ".collect::<Option<Vec<_>>>()?;",
+      "effect": "heap-allocation",
+      "function": "path_refinement_evidence",
+      "id": "caab4a927a622fad63a2",
+      "path": "crates/server/src/request_plan.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "request-runtime-typed-leases",
+      "closure_disposition": "typed-lease",
+      "closure_evidence": "request-reachable entrypoints carry ResourceContext and consume the module's typed slot/byte/disk/transport/rate lease before variable work; request-controlled queue and blocking-task handoffs move an AsyncWorkLease into the child so cancellation of the waiter cannot release accounting before child exit; synchronous filesystem and dependency calls without a narrower response/backend/helper contract acquire a re-entrant BlockingIoLease under the same request lineage and reject new calls after cancellation; shared maps and caches combine cardinality and byte ceilings through one verified insertion predicate and queues are physically bounded and ownership-carrying; every direct dependency belongs to a closed manifest class and request/backend-influenced variable-cost entry points consume one input/work/workspace dependency predicate under their typed owner; tests/resource_inventory.py rejects unbounded channels, lost shared-state evidence, manifest drift and new unreviewed dependency namespace occurrences; bounded pure projections remain covered by that owning request phase",
+      "closure_verification_targets": [
+        "resource_budget_admit",
+        "shared_map_insert_admit",
+        "shared_queue_push_admit",
+        "dependency_call_admit",
+        "async_work_handoff_admit",
+        "blocking_io_start_admit",
+        "request_resource_effect_closure",
+        "terminal_sink_gate"
+      ],
       "code": "file: Arc::new(file),",
       "effect": "heap-allocation",
       "function": "retarget_directory_index",
@@ -64201,10 +64223,10 @@
         "glob_match_resource_admit",
         "bounded_expansion_append_admit"
       ],
-      "code": "for (name, value) in set {",
+      "code": "for (name, value) in always_insertions {",
       "effect": "cpu-iteration",
       "function": "apply",
-      "id": "0b491ee89162c318d878",
+      "id": "11e5473afbcf8a3e132d",
       "path": "crates/server/src/scope_policy.rs",
       "status": "accounted-context"
     },
@@ -64222,10 +64244,10 @@
         "glob_match_resource_admit",
         "bounded_expansion_append_admit"
       ],
-      "code": "for (name, value) in add {",
+      "code": "for (name, value) in self.set_headers.iter().chain(self.add_headers.iter()) {",
       "effect": "cpu-iteration",
       "function": "apply",
-      "id": "632da9ae706add31d3e6",
+      "id": "3821f8fb2c10ea1250c9",
       "path": "crates/server/src/scope_policy.rs",
       "status": "accounted-context"
     },
@@ -64243,10 +64265,10 @@
         "glob_match_resource_admit",
         "bounded_expansion_append_admit"
       ],
-      "code": "for (name, value) in set.iter().chain(add.iter()) {",
+      "code": "loop {",
       "effect": "cpu-iteration",
       "function": "apply",
-      "id": "960643148c291a978b47",
+      "id": "ae2c186ec45dea4ec61e",
       "path": "crates/server/src/scope_policy.rs",
       "status": "accounted-context"
     },
@@ -64272,126 +64294,6 @@
       "status": "accounted-context"
     },
     {
-      "accounting_evidence": [
-        "MAX_",
-        "admit"
-      ],
-      "closure_contract": "closed-input-grammar-bounds",
-      "closure_disposition": "proved-constant-bound",
-      "closure_evidence": "closed grammars, bounded input records and executable checked-arithmetic/iteration kernels give every accepted parse/compile operation a finite implementation ceiling; request-time regex/glob consumers additionally acquire their CPU and expansion budgets",
-      "closure_verification_targets": [
-        "configuration_payload_refinement",
-        "pcre2_grammar_refinement",
-        "glob_match_resource_admit",
-        "bounded_expansion_append_admit"
-      ],
-      "code": "for name in unset {",
-      "effect": "cpu-iteration",
-      "function": "apply",
-      "id": "fdb4707ae1b60a6d72dd",
-      "path": "crates/server/src/scope_policy.rs",
-      "status": "accounted-context"
-    },
-    {
-      "accounting_evidence": [
-        "MAX_",
-        "admit"
-      ],
-      "closure_contract": "closed-input-grammar-bounds",
-      "closure_disposition": "proved-constant-bound",
-      "closure_evidence": "closed grammars, bounded input records and executable checked-arithmetic/iteration kernels give every accepted parse/compile operation a finite implementation ceiling; request-time regex/glob consumers additionally acquire their CPU and expansion budgets",
-      "closure_verification_targets": [
-        "configuration_payload_refinement",
-        "pcre2_grammar_refinement",
-        "glob_match_resource_admit",
-        "bounded_expansion_append_admit"
-      ],
-      "code": "set.extend(self.set_headers.iter());",
-      "effect": "data-growth",
-      "function": "apply",
-      "id": "07950bdff55906a4fc1a",
-      "path": "crates/server/src/scope_policy.rs",
-      "status": "accounted-context"
-    },
-    {
-      "accounting_evidence": [
-        "MAX_",
-        "admit"
-      ],
-      "closure_contract": "closed-input-grammar-bounds",
-      "closure_disposition": "proved-constant-bound",
-      "closure_evidence": "closed grammars, bounded input records and executable checked-arithmetic/iteration kernels give every accepted parse/compile operation a finite implementation ceiling; request-time regex/glob consumers additionally acquire their CPU and expansion budgets",
-      "closure_verification_targets": [
-        "configuration_payload_refinement",
-        "pcre2_grammar_refinement",
-        "glob_match_resource_admit",
-        "bounded_expansion_append_admit"
-      ],
-      "code": "unset.extend(self.unset_headers.iter().map(String::as_str));",
-      "effect": "data-growth",
-      "function": "apply",
-      "id": "66ce8c7c88a458c8395e",
-      "path": "crates/server/src/scope_policy.rs",
-      "status": "accounted-context"
-    },
-    {
-      "accounting_evidence": [
-        "MAX_",
-        "admit"
-      ],
-      "closure_contract": "closed-input-grammar-bounds",
-      "closure_disposition": "proved-constant-bound",
-      "closure_evidence": "closed grammars, bounded input records and executable checked-arithmetic/iteration kernels give every accepted parse/compile operation a finite implementation ceiling; request-time regex/glob consumers additionally acquire their CPU and expansion budgets",
-      "closure_verification_targets": [
-        "configuration_payload_refinement",
-        "pcre2_grammar_refinement",
-        "glob_match_resource_admit",
-        "bounded_expansion_append_admit"
-      ],
-      "code": "add.extend(self.add_headers.iter());",
-      "effect": "data-growth",
-      "function": "apply",
-      "id": "bd8a9397585fb75bc6cc",
-      "path": "crates/server/src/scope_policy.rs",
-      "status": "accounted-context"
-    },
-    {
-      "accounting_evidence": [],
-      "closure_contract": "closed-input-grammar-bounds",
-      "closure_disposition": "proved-constant-bound",
-      "closure_evidence": "closed grammars, bounded input records and executable checked-arithmetic/iteration kernels give every accepted parse/compile operation a finite implementation ceiling; request-time regex/glob consumers additionally acquire their CPU and expansion budgets",
-      "closure_verification_targets": [
-        "configuration_payload_refinement",
-        "pcre2_grammar_refinement",
-        "glob_match_resource_admit",
-        "bounded_expansion_append_admit"
-      ],
-      "code": "let mut set: Vec<&(String, String)> = self.always_set_headers.iter().collect();",
-      "effect": "heap-allocation",
-      "function": "apply",
-      "id": "2cfa2c0ec61671462d22",
-      "path": "crates/server/src/scope_policy.rs",
-      "status": "review-required"
-    },
-    {
-      "accounting_evidence": [],
-      "closure_contract": "closed-input-grammar-bounds",
-      "closure_disposition": "proved-constant-bound",
-      "closure_evidence": "closed grammars, bounded input records and executable checked-arithmetic/iteration kernels give every accepted parse/compile operation a finite implementation ceiling; request-time regex/glob consumers additionally acquire their CPU and expansion budgets",
-      "closure_verification_targets": [
-        "configuration_payload_refinement",
-        "pcre2_grammar_refinement",
-        "glob_match_resource_admit",
-        "bounded_expansion_append_admit"
-      ],
-      "code": ".collect();",
-      "effect": "heap-allocation",
-      "function": "apply",
-      "id": "90bf34e634ae3b2aecb9",
-      "path": "crates/server/src/scope_policy.rs",
-      "status": "review-required"
-    },
-    {
       "accounting_evidence": [],
       "closure_contract": "closed-input-grammar-bounds",
       "closure_disposition": "proved-constant-bound",
@@ -64406,24 +64308,6 @@
       "effect": "heap-allocation",
       "function": "apply",
       "id": "9dd16506b824f0ffc38c",
-      "path": "crates/server/src/scope_policy.rs",
-      "status": "review-required"
-    },
-    {
-      "accounting_evidence": [],
-      "closure_contract": "closed-input-grammar-bounds",
-      "closure_disposition": "proved-constant-bound",
-      "closure_evidence": "closed grammars, bounded input records and executable checked-arithmetic/iteration kernels give every accepted parse/compile operation a finite implementation ceiling; request-time regex/glob consumers additionally acquire their CPU and expansion budgets",
-      "closure_verification_targets": [
-        "configuration_payload_refinement",
-        "pcre2_grammar_refinement",
-        "glob_match_resource_admit",
-        "bounded_expansion_append_admit"
-      ],
-      "code": "let mut add: Vec<&(String, String)> = self.always_add_headers.iter().collect();",
-      "effect": "heap-allocation",
-      "function": "apply",
-      "id": "afbcf105246721b271d4",
       "path": "crates/server/src/scope_policy.rs",
       "status": "review-required"
     },
@@ -64546,24 +64430,6 @@
         "glob_match_resource_admit",
         "bounded_expansion_append_admit"
       ],
-      "code": "for &(op, value) in &self.changes {",
-      "effect": "cpu-iteration",
-      "function": "effective_bits",
-      "id": "19d6d80775d32e0c7f2c",
-      "path": "crates/server/src/scope_policy.rs",
-      "status": "review-required"
-    },
-    {
-      "accounting_evidence": [],
-      "closure_contract": "closed-input-grammar-bounds",
-      "closure_disposition": "proved-constant-bound",
-      "closure_evidence": "closed grammars, bounded input records and executable checked-arithmetic/iteration kernels give every accepted parse/compile operation a finite implementation ceiling; request-time regex/glob consumers additionally acquire their CPU and expansion budgets",
-      "closure_verification_targets": [
-        "configuration_payload_refinement",
-        "pcre2_grammar_refinement",
-        "glob_match_resource_admit",
-        "bounded_expansion_append_admit"
-      ],
       "code": "build: impl FnOnce() -> Result<std::sync::Arc<rustls::ClientConfig>, String>,",
       "effect": "compression-regex-crypto",
       "function": "get_or_init",
@@ -64654,10 +64520,10 @@
         "glob_match_resource_admit",
         "bounded_expansion_append_admit"
       ],
-      "code": "for &(op, bits) in &child.changes {",
+      "code": "for (source_order, &(op, bits)) in child.changes.iter().enumerate() {",
       "effect": "cpu-iteration",
       "function": "merge_child",
-      "id": "01e8fd59a915d82d73f7",
+      "id": "f5a2e4f65d3a5d6453b6",
       "path": "crates/server/src/scope_policy.rs",
       "status": "review-required"
     },
@@ -71130,10 +70996,10 @@
         "request_resource_effect_closure",
         "terminal_sink_gate"
       ],
-      "code": "while let Some(ancestor) = current {",
+      "code": "for component in path.components() {",
       "effect": "cpu-iteration",
-      "function": "bounded_policy_ancestor_dirs",
-      "id": "dff509f3069fc579cc54",
+      "function": "absolute_path_components",
+      "id": "dcc9655e52f85b203f58",
       "path": "crates/server/src/util.rs",
       "status": "review-required"
     },
@@ -71152,10 +71018,76 @@
         "request_resource_effect_closure",
         "terminal_sink_gate"
       ],
-      "code": "let mut dirs = Vec::new();",
+      "code": "Component::Normal(value) if rooted => out.push(value.as_bytes().to_vec()),",
+      "effect": "heap-allocation",
+      "function": "absolute_path_components",
+      "id": "540cd9b82ed08f5dfb6f",
+      "path": "crates/server/src/util.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "request-runtime-typed-leases",
+      "closure_disposition": "typed-lease",
+      "closure_evidence": "request-reachable entrypoints carry ResourceContext and consume the module's typed slot/byte/disk/transport/rate lease before variable work; request-controlled queue and blocking-task handoffs move an AsyncWorkLease into the child so cancellation of the waiter cannot release accounting before child exit; synchronous filesystem and dependency calls without a narrower response/backend/helper contract acquire a re-entrant BlockingIoLease under the same request lineage and reject new calls after cancellation; shared maps and caches combine cardinality and byte ceilings through one verified insertion predicate and queues are physically bounded and ownership-carrying; every direct dependency belongs to a closed manifest class and request/backend-influenced variable-cost entry points consume one input/work/workspace dependency predicate under their typed owner; tests/resource_inventory.py rejects unbounded channels, lost shared-state evidence, manifest drift and new unreviewed dependency namespace occurrences; bounded pure projections remain covered by that owning request phase",
+      "closure_verification_targets": [
+        "resource_budget_admit",
+        "shared_map_insert_admit",
+        "shared_queue_push_admit",
+        "dependency_call_admit",
+        "async_work_handoff_admit",
+        "blocking_io_start_admit",
+        "request_resource_effect_closure",
+        "terminal_sink_gate"
+      ],
+      "code": "let mut out = Vec::new();",
+      "effect": "heap-allocation",
+      "function": "absolute_path_components",
+      "id": "753f501edd867a4d2c22",
+      "path": "crates/server/src/util.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "request-runtime-typed-leases",
+      "closure_disposition": "typed-lease",
+      "closure_evidence": "request-reachable entrypoints carry ResourceContext and consume the module's typed slot/byte/disk/transport/rate lease before variable work; request-controlled queue and blocking-task handoffs move an AsyncWorkLease into the child so cancellation of the waiter cannot release accounting before child exit; synchronous filesystem and dependency calls without a narrower response/backend/helper contract acquire a re-entrant BlockingIoLease under the same request lineage and reject new calls after cancellation; shared maps and caches combine cardinality and byte ceilings through one verified insertion predicate and queues are physically bounded and ownership-carrying; every direct dependency belongs to a closed manifest class and request/backend-influenced variable-cost entry points consume one input/work/workspace dependency predicate under their typed owner; tests/resource_inventory.py rejects unbounded channels, lost shared-state evidence, manifest drift and new unreviewed dependency namespace occurrences; bounded pure projections remain covered by that owning request phase",
+      "closure_verification_targets": [
+        "resource_budget_admit",
+        "shared_map_insert_admit",
+        "shared_queue_push_admit",
+        "dependency_call_admit",
+        "async_work_handoff_admit",
+        "blocking_io_start_admit",
+        "request_resource_effect_closure",
+        "terminal_sink_gate"
+      ],
+      "code": "for depth in depths {",
+      "effect": "cpu-iteration",
+      "function": "bounded_policy_ancestor_dirs",
+      "id": "a08b63dbf7c14360c99d",
+      "path": "crates/server/src/util.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "request-runtime-typed-leases",
+      "closure_disposition": "typed-lease",
+      "closure_evidence": "request-reachable entrypoints carry ResourceContext and consume the module's typed slot/byte/disk/transport/rate lease before variable work; request-controlled queue and blocking-task handoffs move an AsyncWorkLease into the child so cancellation of the waiter cannot release accounting before child exit; synchronous filesystem and dependency calls without a narrower response/backend/helper contract acquire a re-entrant BlockingIoLease under the same request lineage and reject new calls after cancellation; shared maps and caches combine cardinality and byte ceilings through one verified insertion predicate and queues are physically bounded and ownership-carrying; every direct dependency belongs to a closed manifest class and request/backend-influenced variable-cost entry points consume one input/work/workspace dependency predicate under their typed owner; tests/resource_inventory.py rejects unbounded channels, lost shared-state evidence, manifest drift and new unreviewed dependency namespace occurrences; bounded pure projections remain covered by that owning request phase",
+      "closure_verification_targets": [
+        "resource_budget_admit",
+        "shared_map_insert_admit",
+        "shared_queue_push_admit",
+        "dependency_call_admit",
+        "async_work_handoff_admit",
+        "blocking_io_start_admit",
+        "request_resource_effect_closure",
+        "terminal_sink_gate"
+      ],
+      "code": "let mut dirs = Vec::with_capacity(depths.len());",
       "effect": "heap-allocation",
       "function": "bounded_policy_ancestor_dirs",
-      "id": "b17a150396948721aaf9",
+      "id": "080f911ca471612f1d26",
       "path": "crates/server/src/util.rs",
       "status": "review-required"
     },
@@ -71554,6 +71486,72 @@
       "effect": "heap-allocation",
       "function": "path_to_rel",
       "id": "48190a86a411fdbfbbe8",
+      "path": "crates/server/src/util.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "request-runtime-typed-leases",
+      "closure_disposition": "typed-lease",
+      "closure_evidence": "request-reachable entrypoints carry ResourceContext and consume the module's typed slot/byte/disk/transport/rate lease before variable work; request-controlled queue and blocking-task handoffs move an AsyncWorkLease into the child so cancellation of the waiter cannot release accounting before child exit; synchronous filesystem and dependency calls without a narrower response/backend/helper contract acquire a re-entrant BlockingIoLease under the same request lineage and reject new calls after cancellation; shared maps and caches combine cardinality and byte ceilings through one verified insertion predicate and queues are physically bounded and ownership-carrying; every direct dependency belongs to a closed manifest class and request/backend-influenced variable-cost entry points consume one input/work/workspace dependency predicate under their typed owner; tests/resource_inventory.py rejects unbounded channels, lost shared-state evidence, manifest drift and new unreviewed dependency namespace occurrences; bounded pure projections remain covered by that owning request phase",
+      "closure_verification_targets": [
+        "resource_budget_admit",
+        "shared_map_insert_admit",
+        "shared_queue_push_admit",
+        "dependency_call_admit",
+        "async_work_handoff_admit",
+        "blocking_io_start_admit",
+        "request_resource_effect_closure",
+        "terminal_sink_gate"
+      ],
+      "code": "for component in path.components() {",
+      "effect": "cpu-iteration",
+      "function": "relative_path_components",
+      "id": "87f722a81400386cc8a1",
+      "path": "crates/server/src/util.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "request-runtime-typed-leases",
+      "closure_disposition": "typed-lease",
+      "closure_evidence": "request-reachable entrypoints carry ResourceContext and consume the module's typed slot/byte/disk/transport/rate lease before variable work; request-controlled queue and blocking-task handoffs move an AsyncWorkLease into the child so cancellation of the waiter cannot release accounting before child exit; synchronous filesystem and dependency calls without a narrower response/backend/helper contract acquire a re-entrant BlockingIoLease under the same request lineage and reject new calls after cancellation; shared maps and caches combine cardinality and byte ceilings through one verified insertion predicate and queues are physically bounded and ownership-carrying; every direct dependency belongs to a closed manifest class and request/backend-influenced variable-cost entry points consume one input/work/workspace dependency predicate under their typed owner; tests/resource_inventory.py rejects unbounded channels, lost shared-state evidence, manifest drift and new unreviewed dependency namespace occurrences; bounded pure projections remain covered by that owning request phase",
+      "closure_verification_targets": [
+        "resource_budget_admit",
+        "shared_map_insert_admit",
+        "shared_queue_push_admit",
+        "dependency_call_admit",
+        "async_work_handoff_admit",
+        "blocking_io_start_admit",
+        "request_resource_effect_closure",
+        "terminal_sink_gate"
+      ],
+      "code": "Component::Normal(value) => out.push(value.as_bytes().to_vec()),",
+      "effect": "heap-allocation",
+      "function": "relative_path_components",
+      "id": "3e75337a3a91319dc066",
+      "path": "crates/server/src/util.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "request-runtime-typed-leases",
+      "closure_disposition": "typed-lease",
+      "closure_evidence": "request-reachable entrypoints carry ResourceContext and consume the module's typed slot/byte/disk/transport/rate lease before variable work; request-controlled queue and blocking-task handoffs move an AsyncWorkLease into the child so cancellation of the waiter cannot release accounting before child exit; synchronous filesystem and dependency calls without a narrower response/backend/helper contract acquire a re-entrant BlockingIoLease under the same request lineage and reject new calls after cancellation; shared maps and caches combine cardinality and byte ceilings through one verified insertion predicate and queues are physically bounded and ownership-carrying; every direct dependency belongs to a closed manifest class and request/backend-influenced variable-cost entry points consume one input/work/workspace dependency predicate under their typed owner; tests/resource_inventory.py rejects unbounded channels, lost shared-state evidence, manifest drift and new unreviewed dependency namespace occurrences; bounded pure projections remain covered by that owning request phase",
+      "closure_verification_targets": [
+        "resource_budget_admit",
+        "shared_map_insert_admit",
+        "shared_queue_push_admit",
+        "dependency_call_admit",
+        "async_work_handoff_admit",
+        "blocking_io_start_admit",
+        "request_resource_effect_closure",
+        "terminal_sink_gate"
+      ],
+      "code": "let mut out = Vec::new();",
+      "effect": "heap-allocation",
+      "function": "relative_path_components",
+      "id": "8d7b5f46655dffd77497",
       "path": "crates/server/src/util.rs",
       "status": "review-required"
     },
@@ -75482,33 +75480,33 @@
       "status": "external-source-inventory"
     }
   ],
-  "source_sha256": "153b5aad24ae701890bbc6407d74161c51df45f02ab65f03dea6973ca61d77c2",
+  "source_sha256": "3baf9ddd9d978f94f226344215c9d00bccaa004419dbbf701c82828fa387022b",
   "summary": {
     "by_closure_disposition": {
       "external-assumption": 408,
-      "proved-constant-bound": 1140,
-      "typed-lease": 2100
+      "proved-constant-bound": 1132,
+      "typed-lease": 2107
     },
     "by_effect": {
       "compression-regex-crypto": 77,
       "cpu-iteration": 982,
-      "data-growth": 452,
+      "data-growth": 449,
       "filesystem": 152,
-      "heap-allocation": 1256,
+      "heap-allocation": 1258,
       "network": 37,
       "synchronization": 285,
       "task-process": 46,
       "unsafe-ffi-syscall": 361
     },
     "by_status": {
-      "accounted-context": 737,
+      "accounted-context": 733,
       "accounting-boundary": 63,
       "audited-gateway": 326,
       "external-source-inventory": 199,
       "local-bound-candidate": 15,
-      "review-required": 2308
+      "review-required": 2311
     },
-    "effect_sites": 3648,
+    "effect_sites": 3647,
     "files": 59,
     "unclassified_effect_sites": 0
   }

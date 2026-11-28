@@ -572,7 +572,9 @@ fn merge_set_headers(parent: &mut Vec<(String, String)>, child: &[(String, Strin
     for (name, value) in child {
         // A child `Header set` replaces an inherited value with the same name
         // instead of emitting a duplicate field line.
-        parent.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        parent.retain(|(n, _)| {
+            !httpd_rs_verified::header_name_eq_ignore_ascii_case(n.as_bytes(), name.as_bytes())
+        });
         parent.push((name.clone(), value.clone()));
     }
 }
@@ -681,14 +683,7 @@ impl HeaderPolicy {
     }
 
     pub fn ordinary_response_status(&self, status: u16) -> bool {
-        if self.nginx_status_semantics {
-            matches!(
-                status,
-                200 | 201 | 204 | 206 | 301 | 302 | 303 | 304 | 307 | 308
-            )
-        } else {
-            status < 400
-        }
+        httpd_rs_verified::response_header_ordinary_status(self.nginx_status_semantics, status)
     }
 
     /// Apply configured response headers in source-language order: set/add
@@ -700,18 +695,7 @@ impl HeaderPolicy {
         headers: &mut Vec<(std::borrow::Cow<'static, str>, Vec<u8>)>,
         status: u16,
     ) -> Result<(), &'static str> {
-        let mut unset: Vec<&str> = self
-            .always_unset_headers
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let mut set: Vec<&(String, String)> = self.always_set_headers.iter().collect();
-        let mut add: Vec<&(String, String)> = self.always_add_headers.iter().collect();
-        if self.ordinary_response_status(status) {
-            unset.extend(self.unset_headers.iter().map(String::as_str));
-            set.extend(self.set_headers.iter());
-            add.extend(self.add_headers.iter());
-        }
+        let ordinary = self.ordinary_response_status(status);
         let mut count = headers.len();
         let mut bytes = headers.iter().fold(0usize, |total, (name, value)| {
             total
@@ -719,9 +703,19 @@ impl HeaderPolicy {
                 .saturating_add(value.len())
                 .saturating_add(4)
         });
-        for (name, value) in set.iter().chain(add.iter()) {
+        let always_insertions = self
+            .always_set_headers
+            .iter()
+            .chain(self.always_add_headers.iter());
+        for (name, value) in always_insertions {
             count = count.saturating_add(1);
             bytes = bytes.saturating_add(header_bytes(name, value));
+        }
+        if ordinary {
+            for (name, value) in self.set_headers.iter().chain(self.add_headers.iter()) {
+                count = count.saturating_add(1);
+                bytes = bytes.saturating_add(header_bytes(name, value));
+            }
         }
         if !httpd_rs_verified::response_header_budget_admit(
             count as u64,
@@ -731,21 +725,71 @@ impl HeaderPolicy {
         ) {
             return Err("configured response headers exceed the response-header budget");
         }
-        for (name, value) in set {
-            headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
-            headers.push((
-                std::borrow::Cow::Owned(name.clone()),
-                value.as_bytes().to_vec(),
-            ));
-        }
-        for (name, value) in add {
-            headers.push((
-                std::borrow::Cow::Owned(name.clone()),
-                value.as_bytes().to_vec(),
-            ));
-        }
-        for name in unset {
-            headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+
+        let mut state = httpd_rs_verified::response_header_policy_start(
+            ordinary,
+            self.always_set_headers.len(),
+            self.set_headers.len(),
+            self.always_add_headers.len(),
+            self.add_headers.len(),
+            self.always_unset_headers.len(),
+            self.unset_headers.len(),
+        );
+        loop {
+            let (next, action) = httpd_rs_verified::response_header_policy_step(state);
+            state = next;
+            use httpd_rs_verified::ResponseHeaderPolicyAction as Action;
+            let set = match action {
+                Action::AlwaysSet { index } => self.always_set_headers.get(index),
+                Action::OrdinarySet { index } => self.set_headers.get(index),
+                _ => None,
+            };
+            if let Some((name, value)) = set {
+                headers.retain(|(candidate, _)| {
+                    !httpd_rs_verified::header_name_eq_ignore_ascii_case(
+                        candidate.as_bytes(),
+                        name.as_bytes(),
+                    )
+                });
+                headers.push((
+                    std::borrow::Cow::Owned(name.clone()),
+                    value.as_bytes().to_vec(),
+                ));
+                continue;
+            }
+            let add = match action {
+                Action::AlwaysAdd { index } => self.always_add_headers.get(index),
+                Action::OrdinaryAdd { index } => self.add_headers.get(index),
+                _ => None,
+            };
+            if let Some((name, value)) = add {
+                headers.push((
+                    std::borrow::Cow::Owned(name.clone()),
+                    value.as_bytes().to_vec(),
+                ));
+                continue;
+            }
+            let unset = match action {
+                Action::AlwaysUnset { index } => self.always_unset_headers.get(index),
+                Action::OrdinaryUnset { index } => self.unset_headers.get(index),
+                _ => None,
+            };
+            if let Some(name) = unset {
+                headers.retain(|(candidate, _)| {
+                    !httpd_rs_verified::header_name_eq_ignore_ascii_case(
+                        candidate.as_bytes(),
+                        name.as_bytes(),
+                    )
+                });
+                continue;
+            }
+            match action {
+                Action::Advance => {}
+                Action::Complete => break,
+                // The verified cursor proves every emitted index is in range.
+                // Keep a fail-closed guard in optimized Rust builds too.
+                _ => return Err("invalid verified response-header policy action"),
+            }
         }
         Ok(())
     }
@@ -863,6 +907,63 @@ mod header_tests {
             assert!(!headers.iter().any(|(name, _)| name == "X-Normal"));
             assert!(headers.iter().any(|(name, _)| name == "X-Always"));
         }
+    }
+
+    #[test]
+    fn verified_header_fold_visits_every_action_class_in_order() {
+        use httpd_rs_verified::ResponseHeaderPolicyAction as Action;
+        let mut state = httpd_rs_verified::response_header_policy_start(true, 1, 1, 1, 1, 1, 1);
+        let mut actions = Vec::new();
+        loop {
+            let (next, action) = httpd_rs_verified::response_header_policy_step(state);
+            state = next;
+            if action == Action::Complete {
+                break;
+            }
+            actions.push(action);
+        }
+        assert_eq!(
+            actions,
+            vec![
+                Action::AlwaysSet { index: 0 },
+                Action::Advance,
+                Action::OrdinarySet { index: 0 },
+                Action::Advance,
+                Action::AlwaysAdd { index: 0 },
+                Action::Advance,
+                Action::OrdinaryAdd { index: 0 },
+                Action::Advance,
+                Action::AlwaysUnset { index: 0 },
+                Action::Advance,
+                Action::OrdinaryUnset { index: 0 },
+                Action::Advance,
+            ]
+        );
+
+        let mut state = httpd_rs_verified::response_header_policy_start(false, 1, 1, 1, 1, 1, 1);
+        let mut actions = Vec::new();
+        loop {
+            let (next, action) = httpd_rs_verified::response_header_policy_step(state);
+            state = next;
+            if action == Action::Complete {
+                break;
+            }
+            actions.push(action);
+        }
+        assert_eq!(
+            actions,
+            vec![
+                Action::AlwaysSet { index: 0 },
+                Action::Advance,
+                Action::Advance,
+                Action::AlwaysAdd { index: 0 },
+                Action::Advance,
+                Action::Advance,
+                Action::AlwaysUnset { index: 0 },
+                Action::Advance,
+                Action::Advance,
+            ]
+        );
     }
 
     #[test]

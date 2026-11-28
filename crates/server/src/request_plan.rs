@@ -579,9 +579,15 @@ impl RequestPlan {
                 .map_err(|error| PlanError::AccessFiles(error.to_string()))?,
             None => cfg.htaccess_may_apply(&fs_path),
         };
-        let layers_match_target = layers
-            .iter()
-            .all(|layer| fs_path.starts_with(&layer.identity.dir));
+        let path_refinement =
+            Self::path_refinement_evidence(&root, &rel, &fs_path, &layers, explicit_target)
+                .ok_or_else(|| {
+                    PlanError::AccessFiles(format!(
+                        "{}: concrete path/request-plan refinement failed",
+                        fs_path.display()
+                    ))
+                })?;
+        let layers_match_target = httpd_rs_verified::request_path_layers_admit(path_refinement);
         if !httpd_rs_verified::explicit_target_layer_admit(true, true, layers_match_target) {
             // coverage:ignore-start
             return Err(PlanError::AccessFiles(format!(
@@ -613,7 +619,7 @@ impl RequestPlan {
             provenance,
             explicit_target,
             textual_identity,
-            layers_match_target,
+            path_refinement,
         )
         .ok_or_else(|| {
             PlanError::AccessFiles(format!(
@@ -642,8 +648,9 @@ impl RequestPlan {
         provenance: crate::server::MappingProvenance,
         explicit_target: bool,
         textual_identity: bool,
-        layers_match_target: bool,
+        path_refinement: httpd_rs_verified::RequestPathRefinement,
     ) -> Option<httpd_rs_verified::RequestPlanConstructionState> {
+        let layers_match_target = httpd_rs_verified::request_path_layers_admit(path_refinement);
         let mut state = httpd_rs_verified::request_plan_construction_start(
             provenance.source,
             cfg.authorization_generation().identity(),
@@ -673,7 +680,38 @@ impl RequestPlan {
             true,
             layers_match_target,
         )?;
+        state = httpd_rs_verified::request_plan_bind_path_refinement(state, path_refinement)?;
         httpd_rs_verified::request_plan_construction_seal(state, textual_identity)
+    }
+
+    fn path_refinement_evidence(
+        root: &Path,
+        rel: &Path,
+        fs_path: &Path,
+        layers: &[AccessLayer],
+        explicit_target: bool,
+    ) -> Option<httpd_rs_verified::RequestPathRefinement> {
+        let root_components = crate::util::absolute_path_components(root)?;
+        let relative_components = crate::util::relative_path_components(rel)?;
+        let target_components = crate::util::absolute_path_components(fs_path)?;
+        let walk_target = if crate::files::is_dir_cached(fs_path) {
+            fs_path
+        } else {
+            fs_path.parent().unwrap_or(fs_path)
+        };
+        let walk_components = crate::util::absolute_path_components(walk_target)?;
+        let layer_components = layers
+            .iter()
+            .map(|layer| crate::util::absolute_path_components(&layer.identity.dir))
+            .collect::<Option<Vec<_>>>()?;
+        httpd_rs_verified::request_path_refinement(
+            &root_components,
+            &relative_components,
+            &target_components,
+            &walk_components,
+            &layer_components,
+            explicit_target,
+        )
     }
 
     pub(crate) fn admits_consumer(
@@ -777,6 +815,7 @@ impl RequestPlan {
             precomputed_scope.is_some() && !cfg.url_translation_may_terminate(vhost, child_url);
         let construction = httpd_rs_verified::request_plan_retarget(
             self.construction,
+            Self::path_refinement_evidence(&self.root, &rel, &fs_path, &self.layers, false)?,
             true,
             mapped.provenance == self.provenance,
             mapped.root == self.root,
@@ -865,6 +904,7 @@ impl RequestPlan {
         }
         let construction = httpd_rs_verified::request_plan_retarget(
             self.construction,
+            Self::path_refinement_evidence(&root, &rel, &fs_path, &self.layers, false)?,
             true,
             mapped.provenance == self.provenance,
             root == self.root,
@@ -1316,6 +1356,7 @@ mod tests {
             plan.construction.phase,
             httpd_rs_verified::RequestPlanConstructionPhase::Complete
         );
+        assert!(plan.construction.path_refined);
         for consumer in [
             httpd_rs_verified::RequestPlanConsumer::Authorization,
             httpd_rs_verified::RequestPlanConsumer::Cache,
@@ -1346,6 +1387,74 @@ mod tests {
         .unwrap();
         assert!(script_plan.script_alias());
         assert_eq!(script_plan.provenance.mapping_slot, 3);
+    }
+
+    #[test]
+    fn component_path_refinement_rejects_mixed_plan_identities() {
+        let root = crate::util::absolute_path_components(Path::new("/srv/www")).unwrap();
+        let rel = crate::util::relative_path_components(Path::new("assets/app.js")).unwrap();
+        let target =
+            crate::util::absolute_path_components(Path::new("/srv/www/assets/app.js")).unwrap();
+        let walk = crate::util::absolute_path_components(Path::new("/srv/www/assets")).unwrap();
+        let layers = ["/", "/srv", "/srv/www", "/srv/www/assets"]
+            .into_iter()
+            .map(|path| crate::util::absolute_path_components(Path::new(path)).unwrap())
+            .collect::<Vec<_>>();
+        let evidence =
+            httpd_rs_verified::request_path_refinement(&root, &rel, &target, &walk, &layers, false)
+                .unwrap();
+        assert!(httpd_rs_verified::request_path_layers_admit(evidence));
+
+        let wrong_target =
+            crate::util::absolute_path_components(Path::new("/srv/other/assets/app.js")).unwrap();
+        assert!(httpd_rs_verified::request_path_refinement(
+            &root,
+            &rel,
+            &wrong_target,
+            &walk,
+            &layers,
+            false,
+        )
+        .is_none());
+
+        let reversed_layers = layers.iter().cloned().rev().collect::<Vec<_>>();
+        assert!(httpd_rs_verified::request_path_refinement(
+            &root,
+            &rel,
+            &target,
+            &walk,
+            &reversed_layers,
+            false,
+        )
+        .is_none());
+
+        // A descriptor-selected target below a canonicalized symlink root is
+        // allowed to have a different prefix, but its relative identity must
+        // still be the exact selected-target suffix.
+        let explicit_target =
+            crate::util::absolute_path_components(Path::new("/mnt/release/assets/app.js")).unwrap();
+        let explicit_walk =
+            crate::util::absolute_path_components(Path::new("/mnt/release/assets")).unwrap();
+        assert!(httpd_rs_verified::request_path_refinement(
+            &root,
+            &rel,
+            &explicit_target,
+            &explicit_walk,
+            &[],
+            true,
+        )
+        .is_some());
+        let wrong_rel =
+            crate::util::relative_path_components(Path::new("assets/other.js")).unwrap();
+        assert!(httpd_rs_verified::request_path_refinement(
+            &root,
+            &wrong_rel,
+            &explicit_target,
+            &explicit_walk,
+            &[],
+            true,
+        )
+        .is_none());
     }
 
     #[test]

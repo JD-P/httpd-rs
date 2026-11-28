@@ -4499,6 +4499,351 @@ pub proof fn admitted_response_headers_are_bounded(
 {
 }
 
+// ---------------------------------------------------------------------------
+// Response-header policy application refinement
+// ---------------------------------------------------------------------------
+
+/// The source-neutral status predicate for ordinary response-header actions.
+/// Apache's `Header onsuccess` applies to every status below 400, while nginx
+/// deliberately uses its smaller documented status whitelist. `always`
+/// actions do not consult this predicate.
+pub open spec fn response_header_ordinary_status_spec(
+    nginx_semantics: bool,
+    status: u16,
+) -> bool {
+    if nginx_semantics {
+        status == 200
+            || status == 201
+            || status == 204
+            || status == 206
+            || status == 301
+            || status == 302
+            || status == 303
+            || status == 304
+            || status == 307
+            || status == 308
+    } else {
+        status < 400
+    }
+}
+
+pub fn response_header_ordinary_status(
+    nginx_semantics: bool,
+    status: u16,
+) -> (ordinary: bool)
+    ensures ordinary == response_header_ordinary_status_spec(nginx_semantics, status),
+{
+    if nginx_semantics {
+        status == 200
+            || status == 201
+            || status == 204
+            || status == 206
+            || status == 301
+            || status == 302
+            || status == 303
+            || status == 304
+            || status == 307
+            || status == 308
+    } else {
+        status < 400
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResponseHeaderPolicyPhase {
+    AlwaysSet,
+    OrdinarySet,
+    AlwaysAdd,
+    OrdinaryAdd,
+    AlwaysUnset,
+    OrdinaryUnset,
+    Complete,
+}
+
+/// One operation selected by the verified response-header fold. Indices refer
+/// directly to the corresponding immutable vector in `HeaderPolicy`; no
+/// header names or values are copied into a parallel model.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResponseHeaderPolicyAction {
+    AlwaysSet { index: usize },
+    OrdinarySet { index: usize },
+    AlwaysAdd { index: usize },
+    OrdinaryAdd { index: usize },
+    AlwaysUnset { index: usize },
+    OrdinaryUnset { index: usize },
+    Advance,
+    Complete,
+}
+
+/// Runtime cursor. Fields are public so Verus can expose the transition
+/// invariant to downstream proof crates; production treats the value as
+/// opaque and only constructs/advances it through the functions below.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ResponseHeaderPolicyState {
+    pub phase: ResponseHeaderPolicyPhase,
+    pub index: usize,
+    pub ordinary: bool,
+    pub always_set_len: usize,
+    pub ordinary_set_len: usize,
+    pub always_add_len: usize,
+    pub ordinary_add_len: usize,
+    pub always_unset_len: usize,
+    pub ordinary_unset_len: usize,
+}
+
+pub open spec fn response_header_policy_phase_len(
+    state: ResponseHeaderPolicyState,
+) -> nat {
+    match state.phase {
+        ResponseHeaderPolicyPhase::AlwaysSet => state.always_set_len as nat,
+        ResponseHeaderPolicyPhase::OrdinarySet => state.ordinary_set_len as nat,
+        ResponseHeaderPolicyPhase::AlwaysAdd => state.always_add_len as nat,
+        ResponseHeaderPolicyPhase::OrdinaryAdd => state.ordinary_add_len as nat,
+        ResponseHeaderPolicyPhase::AlwaysUnset => state.always_unset_len as nat,
+        ResponseHeaderPolicyPhase::OrdinaryUnset => state.ordinary_unset_len as nat,
+        ResponseHeaderPolicyPhase::Complete => 0,
+    }
+}
+
+pub open spec fn response_header_policy_state_inv(
+    state: ResponseHeaderPolicyState,
+) -> bool {
+    &&& state.index as nat <= response_header_policy_phase_len(state)
+    &&& (state.phase == ResponseHeaderPolicyPhase::Complete ==> state.index == 0)
+}
+
+pub fn response_header_policy_start(
+    ordinary: bool,
+    always_set_len: usize,
+    ordinary_set_len: usize,
+    always_add_len: usize,
+    ordinary_add_len: usize,
+    always_unset_len: usize,
+    ordinary_unset_len: usize,
+) -> (state: ResponseHeaderPolicyState)
+    ensures
+        response_header_policy_state_inv(state),
+        state.phase == ResponseHeaderPolicyPhase::AlwaysSet,
+        state.index == 0,
+{
+    ResponseHeaderPolicyState {
+        phase: ResponseHeaderPolicyPhase::AlwaysSet,
+        index: 0,
+        ordinary,
+        always_set_len,
+        ordinary_set_len,
+        always_add_len,
+        ordinary_add_len,
+        always_unset_len,
+        ordinary_unset_len,
+    }
+}
+
+/// Advance exactly one position in the ordered fold:
+///
+/// always-set -> ordinary-set -> always-add -> ordinary-add ->
+/// always-unset -> ordinary-unset -> complete.
+///
+/// Ordinary phases are traversed but emit no action for an ineligible status.
+/// `Advance` makes phase changes explicit to the consuming loop and gives it a
+/// simple finite bound of actions plus six transitions.
+pub fn response_header_policy_step(
+    state: ResponseHeaderPolicyState,
+) -> (out: (ResponseHeaderPolicyState, ResponseHeaderPolicyAction))
+    requires response_header_policy_state_inv(state),
+    ensures
+        response_header_policy_state_inv(out.0),
+        out.0.ordinary == state.ordinary,
+        out.0.always_set_len == state.always_set_len,
+        out.0.ordinary_set_len == state.ordinary_set_len,
+        out.0.always_add_len == state.always_add_len,
+        out.0.ordinary_add_len == state.ordinary_add_len,
+        out.0.always_unset_len == state.always_unset_len,
+        out.0.ordinary_unset_len == state.ordinary_unset_len,
+        match out.1 {
+            ResponseHeaderPolicyAction::AlwaysSet { index } => {
+                &&& state.phase == ResponseHeaderPolicyPhase::AlwaysSet
+                &&& index == state.index
+                &&& index < state.always_set_len
+                &&& out.0.phase == state.phase
+                &&& out.0.index == state.index + 1
+            }
+            ResponseHeaderPolicyAction::OrdinarySet { index } => {
+                &&& state.phase == ResponseHeaderPolicyPhase::OrdinarySet
+                &&& state.ordinary
+                &&& index == state.index
+                &&& index < state.ordinary_set_len
+                &&& out.0.phase == state.phase
+                &&& out.0.index == state.index + 1
+            }
+            ResponseHeaderPolicyAction::AlwaysAdd { index } => {
+                &&& state.phase == ResponseHeaderPolicyPhase::AlwaysAdd
+                &&& index == state.index
+                &&& index < state.always_add_len
+                &&& out.0.phase == state.phase
+                &&& out.0.index == state.index + 1
+            }
+            ResponseHeaderPolicyAction::OrdinaryAdd { index } => {
+                &&& state.phase == ResponseHeaderPolicyPhase::OrdinaryAdd
+                &&& state.ordinary
+                &&& index == state.index
+                &&& index < state.ordinary_add_len
+                &&& out.0.phase == state.phase
+                &&& out.0.index == state.index + 1
+            }
+            ResponseHeaderPolicyAction::AlwaysUnset { index } => {
+                &&& state.phase == ResponseHeaderPolicyPhase::AlwaysUnset
+                &&& index == state.index
+                &&& index < state.always_unset_len
+                &&& out.0.phase == state.phase
+                &&& out.0.index == state.index + 1
+            }
+            ResponseHeaderPolicyAction::OrdinaryUnset { index } => {
+                &&& state.phase == ResponseHeaderPolicyPhase::OrdinaryUnset
+                &&& state.ordinary
+                &&& index == state.index
+                &&& index < state.ordinary_unset_len
+                &&& out.0.phase == state.phase
+                &&& out.0.index == state.index + 1
+            }
+            ResponseHeaderPolicyAction::Advance => {
+                &&& out.0.index == 0
+                &&& match state.phase {
+                    ResponseHeaderPolicyPhase::AlwaysSet => {
+                        state.index == state.always_set_len
+                            && out.0.phase == ResponseHeaderPolicyPhase::OrdinarySet
+                    }
+                    ResponseHeaderPolicyPhase::OrdinarySet => {
+                        (!state.ordinary || state.index == state.ordinary_set_len)
+                            && out.0.phase == ResponseHeaderPolicyPhase::AlwaysAdd
+                    }
+                    ResponseHeaderPolicyPhase::AlwaysAdd => {
+                        state.index == state.always_add_len
+                            && out.0.phase == ResponseHeaderPolicyPhase::OrdinaryAdd
+                    }
+                    ResponseHeaderPolicyPhase::OrdinaryAdd => {
+                        (!state.ordinary || state.index == state.ordinary_add_len)
+                            && out.0.phase == ResponseHeaderPolicyPhase::AlwaysUnset
+                    }
+                    ResponseHeaderPolicyPhase::AlwaysUnset => {
+                        state.index == state.always_unset_len
+                            && out.0.phase == ResponseHeaderPolicyPhase::OrdinaryUnset
+                    }
+                    ResponseHeaderPolicyPhase::OrdinaryUnset => {
+                        (!state.ordinary || state.index == state.ordinary_unset_len)
+                            && out.0.phase == ResponseHeaderPolicyPhase::Complete
+                    }
+                    ResponseHeaderPolicyPhase::Complete => false,
+                }
+            }
+            ResponseHeaderPolicyAction::Complete => {
+                &&& state.phase == ResponseHeaderPolicyPhase::Complete
+                &&& out.0 == state
+            }
+        },
+{
+    reveal(response_header_policy_state_inv);
+    reveal(response_header_policy_phase_len);
+    match state.phase {
+        ResponseHeaderPolicyPhase::AlwaysSet => {
+            if state.index < state.always_set_len {
+                let index = state.index;
+                let next = ResponseHeaderPolicyState { index: index + 1, ..state };
+                (next, ResponseHeaderPolicyAction::AlwaysSet { index })
+            } else {
+                let next = ResponseHeaderPolicyState {
+                    phase: ResponseHeaderPolicyPhase::OrdinarySet,
+                    index: 0,
+                    ..state
+                };
+                (next, ResponseHeaderPolicyAction::Advance)
+            }
+        }
+        ResponseHeaderPolicyPhase::OrdinarySet => {
+            if state.ordinary && state.index < state.ordinary_set_len {
+                let index = state.index;
+                let next = ResponseHeaderPolicyState { index: index + 1, ..state };
+                (next, ResponseHeaderPolicyAction::OrdinarySet { index })
+            } else {
+                let next = ResponseHeaderPolicyState {
+                    phase: ResponseHeaderPolicyPhase::AlwaysAdd,
+                    index: 0,
+                    ..state
+                };
+                (next, ResponseHeaderPolicyAction::Advance)
+            }
+        }
+        ResponseHeaderPolicyPhase::AlwaysAdd => {
+            if state.index < state.always_add_len {
+                let index = state.index;
+                let next = ResponseHeaderPolicyState { index: index + 1, ..state };
+                (next, ResponseHeaderPolicyAction::AlwaysAdd { index })
+            } else {
+                let next = ResponseHeaderPolicyState {
+                    phase: ResponseHeaderPolicyPhase::OrdinaryAdd,
+                    index: 0,
+                    ..state
+                };
+                (next, ResponseHeaderPolicyAction::Advance)
+            }
+        }
+        ResponseHeaderPolicyPhase::OrdinaryAdd => {
+            if state.ordinary && state.index < state.ordinary_add_len {
+                let index = state.index;
+                let next = ResponseHeaderPolicyState { index: index + 1, ..state };
+                (next, ResponseHeaderPolicyAction::OrdinaryAdd { index })
+            } else {
+                let next = ResponseHeaderPolicyState {
+                    phase: ResponseHeaderPolicyPhase::AlwaysUnset,
+                    index: 0,
+                    ..state
+                };
+                (next, ResponseHeaderPolicyAction::Advance)
+            }
+        }
+        ResponseHeaderPolicyPhase::AlwaysUnset => {
+            if state.index < state.always_unset_len {
+                let index = state.index;
+                let next = ResponseHeaderPolicyState { index: index + 1, ..state };
+                (next, ResponseHeaderPolicyAction::AlwaysUnset { index })
+            } else {
+                let next = ResponseHeaderPolicyState {
+                    phase: ResponseHeaderPolicyPhase::OrdinaryUnset,
+                    index: 0,
+                    ..state
+                };
+                (next, ResponseHeaderPolicyAction::Advance)
+            }
+        }
+        ResponseHeaderPolicyPhase::OrdinaryUnset => {
+            if state.ordinary && state.index < state.ordinary_unset_len {
+                let index = state.index;
+                let next = ResponseHeaderPolicyState { index: index + 1, ..state };
+                (next, ResponseHeaderPolicyAction::OrdinaryUnset { index })
+            } else {
+                let next = ResponseHeaderPolicyState {
+                    phase: ResponseHeaderPolicyPhase::Complete,
+                    index: 0,
+                    ..state
+                };
+                (next, ResponseHeaderPolicyAction::Advance)
+            }
+        }
+        ResponseHeaderPolicyPhase::Complete => {
+            (state, ResponseHeaderPolicyAction::Complete)
+        }
+    }
+}
+
+/// Public byte comparison used by the production merge/application folds.
+/// Header-name equality is therefore the same proved ASCII relation in both
+/// configuration construction and response mutation.
+pub fn header_name_eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> (ok: bool)
+    ensures ok == eq_ignore_ascii_case_spec(a@, b@),
+{
+    eq_ignore_ascii_case(a, b)
+}
+
 /// A backend may select a WebSocket negotiation item only when its syntax was
 /// accepted, the client offered it, and the switching response did not make
 /// the selection ambiguous by repeating it.
@@ -25817,6 +26162,339 @@ pub proof fn hierarchical_lease_pair_resize_is_atomic(
 }
 
 // ---------------------------------------------------------------------------
+// Concrete component-path refinement
+// ---------------------------------------------------------------------------
+
+/// Exact component-prefix relation used for filesystem identities. Components
+/// are supplied by Rust's `Path::components` adapter, which is the explicit
+/// library boundary; every comparison and composition after that boundary is
+/// byte-exact here. This avoids treating `/srv/www2` as a child of `/srv/www`
+/// and does not rely on lossy UTF-8 conversion.
+pub open spec fn path_components_prefix_spec(
+    target: Seq<Vec<u8>>,
+    base: Seq<Vec<u8>>,
+) -> bool {
+    base.len() <= target.len()
+        && (forall|i: int| 0 <= i < base.len() ==> target[i]@ == base[i]@)
+}
+
+pub fn path_components_prefix(
+    target: &[Vec<u8>],
+    base: &[Vec<u8>],
+) -> (prefix: bool)
+    ensures prefix == path_components_prefix_spec(target@, base@),
+{
+    if base.len() > target.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < base.len()
+        invariant
+            i <= base.len(),
+            base.len() <= target.len(),
+            forall|j: int| 0 <= j < i ==> target@[j]@ == base@[j]@,
+        decreases base.len() - i,
+    {
+        if !bytes_eq(&target[i], &base[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub open spec fn path_components_join_spec(
+    root: Seq<Vec<u8>>,
+    relative: Seq<Vec<u8>>,
+    target: Seq<Vec<u8>>,
+) -> bool {
+    target.len() == root.len() + relative.len()
+        && (forall|i: int| 0 <= i < root.len() ==> target[i]@ == root[i]@)
+        && (forall|i: int| 0 <= i < relative.len()
+            ==> target[root.len() as int + i]@ == relative[i]@)
+}
+
+proof fn path_components_join_relative_index(
+    root: Seq<Vec<u8>>,
+    relative: Seq<Vec<u8>>,
+    target: Seq<Vec<u8>>,
+    index: int,
+)
+    requires
+        path_components_join_spec(root, relative, target),
+        0 <= index < relative.len(),
+    ensures target[root.len() as int + index]@ == relative[index]@,
+{
+    reveal(path_components_join_spec);
+    assert(forall|i: int| 0 <= i < relative.len()
+        ==> target[root.len() as int + i]@ == relative[i]@);
+    assert(relative[index]@ == relative[index]@);
+}
+
+/// Prove that the concrete mapped target is exactly `root.join(relative)` in
+/// component space. The adapter separately establishes that root/target are
+/// absolute and `relative` is relative; this function owns all component
+/// equality and checked-length arithmetic.
+pub fn path_components_join(
+    root: &[Vec<u8>],
+    relative: &[Vec<u8>],
+    target: &[Vec<u8>],
+) -> (joined: bool)
+    ensures joined == path_components_join_spec(root@, relative@, target@),
+{
+    if root.len() > target.len() {
+        return false;
+    }
+    if relative.len() != target.len() - root.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < root.len()
+        invariant
+            i <= root.len(),
+            target.len() == root.len() + relative.len(),
+            forall|j: int| 0 <= j < i ==> target@[j]@ == root@[j]@,
+        decreases root.len() - i,
+    {
+        if !bytes_eq(&target[i], &root[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    let mut j: usize = 0;
+    while j < relative.len()
+        invariant
+            j <= relative.len(),
+            target.len() == root.len() + relative.len(),
+            forall|k: int| 0 <= k < root.len() ==> target@[k]@ == root@[k]@,
+            forall|k: int| 0 <= k < j
+                ==> target@[root.len() as int + k]@ == relative@[k]@,
+        decreases relative.len() - j,
+    {
+        if !bytes_eq(&target[root.len() + j], &relative[j]) {
+            assert(target@[root.len() as int + j as int]@ != relative@[j as int]@);
+            assert(!path_components_join_spec(root@, relative@, target@)) by {
+                if path_components_join_spec(root@, relative@, target@) {
+                    path_components_join_relative_index(root@, relative@, target@, j as int);
+                }
+            }
+            return false;
+        }
+        j = j + 1;
+    }
+    true
+}
+
+pub open spec fn path_components_suffix_spec(
+    target: Seq<Vec<u8>>,
+    suffix: Seq<Vec<u8>>,
+) -> bool {
+    suffix.len() <= target.len()
+        && (forall|i: int| 0 <= i < suffix.len()
+            ==> target[target.len() as int - suffix.len() as int + i]@ == suffix[i]@)
+}
+
+/// Explicit descriptor-selected targets may be outside the lexical spelling
+/// of a symlinked mapping root. Their relative identity must nevertheless be
+/// the exact component suffix of the selected target; an unrelated caller
+/// path cannot be attached to the RequestPlan.
+pub fn path_components_suffix(
+    target: &[Vec<u8>],
+    suffix: &[Vec<u8>],
+) -> (matches: bool)
+    ensures matches == path_components_suffix_spec(target@, suffix@),
+{
+    if suffix.len() > target.len() {
+        return false;
+    }
+    let start = target.len() - suffix.len();
+    let mut i: usize = 0;
+    while i < suffix.len()
+        invariant
+            i <= suffix.len(),
+            suffix.len() <= target.len(),
+            start == target.len() - suffix.len(),
+            forall|j: int| 0 <= j < i
+                ==> target@[start as int + j]@ == suffix@[j]@,
+        decreases suffix.len() - i,
+    {
+        if !bytes_eq(&target[start + i], &suffix[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// The only legal root-to-leaf ancestor walk contains depths 0..=N in that
+/// exact order. The server consumes this vector directly when constructing
+/// the directories visited by `<Directory>` and access-file evaluation.
+pub fn path_ancestor_depths(component_count: usize) -> (depths: Vec<usize>)
+    ensures
+        depths@.len() == component_count as nat + 1,
+        forall|i: int| 0 <= i < depths@.len() ==> depths@[i] as int == i,
+{
+    let mut depths = Vec::with_capacity(component_count.saturating_add(1));
+    let mut depth: usize = 0;
+    loop
+        invariant
+            depth <= component_count,
+            depths@.len() == depth as nat,
+            forall|i: int| 0 <= i < depths@.len() ==> depths@[i] as int == i,
+        decreases component_count - depth,
+    {
+        depths.push(depth);
+        if depth == component_count {
+            return depths;
+        }
+        depth = depth + 1;
+    }
+}
+
+/// Evidence that the concrete root/relative/target tuple and its
+/// access-file domain have one byte-exact component interpretation. Ordinary
+/// mappings require exact root concatenation; explicit descriptor-selected
+/// targets use the exact suffix rule above because a canonical symlink target
+/// can intentionally live outside the lexical mapping root.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RequestPathRefinement {
+    pub explicit_target: bool,
+    pub target_binding: bool,
+    pub walk_is_target_or_parent: bool,
+    pub layers_are_ordered_ancestors: bool,
+}
+
+pub open spec fn request_path_refinement_inv(
+    evidence: RequestPathRefinement,
+) -> bool {
+    evidence.target_binding
+        && evidence.walk_is_target_or_parent
+        && evidence.layers_are_ordered_ancestors
+}
+
+/// Full logical meaning of a certificate returned for one concrete set of
+/// component vectors. Keeping this relation separate from the compact runtime
+/// certificate makes the exact refinement theorem reviewable without storing
+/// duplicate `PathBuf` data in every request plan.
+pub open spec fn request_path_refinement_evidence_spec(
+    root: Seq<Vec<u8>>,
+    relative: Seq<Vec<u8>>,
+    target: Seq<Vec<u8>>,
+    walk_target: Seq<Vec<u8>>,
+    layer_dirs: Seq<Vec<Vec<u8>>>,
+    explicit_target: bool,
+    evidence: RequestPathRefinement,
+) -> bool {
+    &&& request_path_refinement_inv(evidence)
+    &&& evidence.explicit_target == explicit_target
+    &&& if explicit_target {
+        path_components_suffix_spec(target, relative)
+    } else {
+        path_components_join_spec(root, relative, target)
+    }
+    &&& path_components_prefix_spec(target, walk_target)
+    &&& (walk_target.len() == target.len() || walk_target.len() + 1 == target.len())
+    &&& forall|i: int| 0 <= i < layer_dirs.len()
+        ==> path_components_prefix_spec(target, layer_dirs[i]@)
+    &&& forall|i: int| 0 < i < layer_dirs.len()
+        ==> layer_dirs[i - 1]@.len() <= #[trigger] layer_dirs[i]@.len()
+}
+
+pub fn request_path_refinement(
+    root: &[Vec<u8>],
+    relative: &[Vec<u8>],
+    target: &[Vec<u8>],
+    walk_target: &[Vec<u8>],
+    layer_dirs: &[Vec<Vec<u8>>],
+    explicit_target: bool,
+) -> (evidence: Option<RequestPathRefinement>)
+    ensures match evidence {
+        Some(value) => request_path_refinement_evidence_spec(
+            root@,
+            relative@,
+            target@,
+            walk_target@,
+            layer_dirs@,
+            explicit_target,
+            value,
+        ),
+        None => true,
+    },
+{
+    let target_binding = if explicit_target {
+        path_components_suffix(target, relative)
+    } else {
+        path_components_join(root, relative, target)
+    };
+    if !target_binding {
+        return None;
+    }
+    let walk_is_target_or_parent = path_components_prefix(target, walk_target)
+        && (walk_target.len() == target.len()
+            || (walk_target.len() < target.len()
+                && walk_target.len() + 1 == target.len()));
+    if !walk_is_target_or_parent {
+        return None;
+    }
+    let mut i: usize = 0;
+    let mut previous_depth: usize = 0;
+    while i < layer_dirs.len()
+        invariant
+            i <= layer_dirs.len(),
+            forall|j: int| 0 <= j < i
+                ==> path_components_prefix_spec(target@, layer_dirs@[j]@),
+            forall|j: int| 0 < j < i
+                ==> layer_dirs@[j - 1]@.len() <= #[trigger] layer_dirs@[j]@.len(),
+            i > 0 ==> previous_depth == layer_dirs@[i as int - 1]@.len(),
+        decreases layer_dirs.len() - i,
+    {
+        if !path_components_prefix(target, &layer_dirs[i]) {
+            return None;
+        }
+        if i > 0 && layer_dirs[i].len() < previous_depth {
+            return None;
+        }
+        previous_depth = layer_dirs[i].len();
+        i = i + 1;
+    }
+    Some(RequestPathRefinement {
+        explicit_target,
+        target_binding: true,
+        walk_is_target_or_parent: true,
+        layers_are_ordered_ancestors: true,
+    })
+}
+
+pub proof fn ordinary_request_path_refinement_is_exact_join(
+    root: Seq<Vec<u8>>,
+    relative: Seq<Vec<u8>>,
+    target: Seq<Vec<u8>>,
+    walk_target: Seq<Vec<u8>>,
+    layer_dirs: Seq<Vec<Vec<u8>>>,
+    evidence: RequestPathRefinement,
+)
+    requires
+        request_path_refinement_evidence_spec(
+            root,
+            relative,
+            target,
+            walk_target,
+            layer_dirs,
+            false,
+            evidence,
+        ),
+    ensures path_components_join_spec(root, relative, target),
+{
+}
+
+pub fn request_path_layers_admit(evidence: RequestPathRefinement) -> (admit: bool)
+    requires request_path_refinement_inv(evidence),
+    ensures admit,
+{
+    evidence.layers_are_ordered_ancestors
+}
+
+// ---------------------------------------------------------------------------
 // Immutable RequestPlan construction
 // ---------------------------------------------------------------------------
 
@@ -25965,6 +26643,7 @@ pub enum RequestPlanConstructionPhase {
     Root,
     Target,
     AccessWalk,
+    PathRefined,
     Complete,
 }
 
@@ -26000,6 +26679,7 @@ pub struct RequestPlanConstructionState {
     pub root_bound: bool,
     pub target_bound: bool,
     pub access_walk_bound: bool,
+    pub path_refined: bool,
     pub textual_identity: bool,
 }
 
@@ -26011,7 +26691,8 @@ pub open spec fn request_plan_phase_rank(phase: RequestPlanConstructionPhase) ->
         RequestPlanConstructionPhase::Root => 3,
         RequestPlanConstructionPhase::Target => 4,
         RequestPlanConstructionPhase::AccessWalk => 5,
-        RequestPlanConstructionPhase::Complete => 6,
+        RequestPlanConstructionPhase::PathRefined => 6,
+        RequestPlanConstructionPhase::Complete => 7,
     }
 }
 
@@ -26026,6 +26707,7 @@ pub open spec fn request_plan_construction_inv(state: RequestPlanConstructionSta
             &&& !state.root_bound
             &&& !state.target_bound
             &&& !state.access_walk_bound
+            &&& !state.path_refined
             &&& !state.textual_identity
         }
         RequestPlanConstructionPhase::Vhost => {
@@ -26034,6 +26716,7 @@ pub open spec fn request_plan_construction_inv(state: RequestPlanConstructionSta
             &&& !state.root_bound
             &&& !state.target_bound
             &&& !state.access_walk_bound
+            &&& !state.path_refined
             &&& !state.textual_identity
         }
         RequestPlanConstructionPhase::Mapping => {
@@ -26042,6 +26725,7 @@ pub open spec fn request_plan_construction_inv(state: RequestPlanConstructionSta
             &&& !state.root_bound
             &&& !state.target_bound
             &&& !state.access_walk_bound
+            &&& !state.path_refined
             &&& !state.textual_identity
             &&& request_mapping_selection_spec(
                 state.mapping_kind, state.mapping_slot, state.mapping_scan,
@@ -26053,6 +26737,7 @@ pub open spec fn request_plan_construction_inv(state: RequestPlanConstructionSta
             &&& state.root_bound
             &&& !state.target_bound
             &&& !state.access_walk_bound
+            &&& !state.path_refined
             &&& !state.textual_identity
             &&& request_mapping_selection_spec(
                 state.mapping_kind, state.mapping_slot, state.mapping_scan,
@@ -26064,6 +26749,7 @@ pub open spec fn request_plan_construction_inv(state: RequestPlanConstructionSta
             &&& state.root_bound
             &&& state.target_bound
             &&& !state.access_walk_bound
+            &&& !state.path_refined
             &&& !state.textual_identity
             &&& request_mapping_selection_spec(
                 state.mapping_kind, state.mapping_slot, state.mapping_scan,
@@ -26075,6 +26761,19 @@ pub open spec fn request_plan_construction_inv(state: RequestPlanConstructionSta
             &&& state.root_bound
             &&& state.target_bound
             &&& state.access_walk_bound
+            &&& !state.path_refined
+            &&& !state.textual_identity
+            &&& request_mapping_selection_spec(
+                state.mapping_kind, state.mapping_slot, state.mapping_scan,
+            )
+        }
+        RequestPlanConstructionPhase::PathRefined => {
+            &&& state.vhost_bound
+            &&& state.mapping_bound
+            &&& state.root_bound
+            &&& state.target_bound
+            &&& state.access_walk_bound
+            &&& state.path_refined
             &&& !state.textual_identity
             &&& request_mapping_selection_spec(
                 state.mapping_kind, state.mapping_slot, state.mapping_scan,
@@ -26086,6 +26785,7 @@ pub open spec fn request_plan_construction_inv(state: RequestPlanConstructionSta
             &&& state.root_bound
             &&& state.target_bound
             &&& state.access_walk_bound
+            &&& state.path_refined
             &&& state.textual_identity
             &&& request_mapping_selection_spec(
                 state.mapping_kind, state.mapping_slot, state.mapping_scan,
@@ -26130,6 +26830,7 @@ pub fn request_plan_construction_start(
         root_bound: false,
         target_bound: false,
         access_walk_bound: false,
+        path_refined: false,
         textual_identity: false,
     })
 }
@@ -26313,6 +27014,42 @@ pub fn request_plan_bind_access_walk(
     }
 }
 
+/// Consume the opaque certificate produced from the concrete component
+/// vectors. This is deliberately a separate construction phase: callers can
+/// no longer complete a RequestPlan by self-asserting that a root join or
+/// ancestor walk was coherent.
+pub fn request_plan_bind_path_refinement(
+    state: RequestPlanConstructionState,
+    _evidence: RequestPathRefinement,
+) -> (next: Option<RequestPlanConstructionState>)
+    requires
+        request_plan_construction_inv(state),
+        request_path_refinement_inv(_evidence),
+    ensures match next {
+        Some(value) => {
+            &&& request_plan_construction_inv(value)
+            &&& value.phase == RequestPlanConstructionPhase::PathRefined
+            &&& value.path_refined
+            &&& value.mapping_slot == state.mapping_slot
+            &&& value.target_revision == state.target_revision
+        }
+        None => true,
+    },
+{
+    reveal(request_plan_construction_inv);
+    reveal(request_plan_phase_rank);
+    match state.phase {
+        RequestPlanConstructionPhase::AccessWalk => {
+            Some(RequestPlanConstructionState {
+                phase: RequestPlanConstructionPhase::PathRefined,
+                path_refined: true,
+                ..state
+            })
+        }
+        _ => None,
+    }
+}
+
 pub fn request_plan_construction_seal(
     state: RequestPlanConstructionState,
     textual_identity: bool,
@@ -26331,7 +27068,7 @@ pub fn request_plan_construction_seal(
     reveal(request_plan_construction_inv);
     reveal(request_plan_phase_rank);
     match state.phase {
-        RequestPlanConstructionPhase::AccessWalk if textual_identity => {
+        RequestPlanConstructionPhase::PathRefined if textual_identity => {
             Some(RequestPlanConstructionState {
                 phase: RequestPlanConstructionPhase::Complete,
                 textual_identity: true,
@@ -26401,6 +27138,7 @@ pub open spec fn request_plan_retarget_spec(
 
 pub fn request_plan_retarget(
     state: RequestPlanConstructionState,
+    _path_evidence: RequestPathRefinement,
     canonical_target: bool,
     same_mapping_provenance: bool,
     same_mapping_root: bool,
@@ -26408,7 +27146,9 @@ pub fn request_plan_retarget(
     same_access_layers: bool,
     textual_identity: bool,
 ) -> (next: Option<RequestPlanConstructionState>)
-    requires request_plan_construction_inv(state),
+    requires
+        request_plan_construction_inv(state),
+        request_path_refinement_inv(_path_evidence),
     ensures
         next == request_plan_retarget_spec(
             state,
@@ -26468,6 +27208,7 @@ pub proof fn complete_request_plan_has_one_coherent_identity(
         state.root_bound,
         state.target_bound,
         state.access_walk_bound,
+        state.path_refined,
         state.textual_identity,
         request_mapping_selection_spec(
             state.mapping_kind,

@@ -67,7 +67,7 @@ Every site also has one independent closure disposition:
 `closure_contracts` in the policy supply module-level evidence where a local
 expression does not itself name the owning lease. CI requires exactly one
 disposition for every effect and fails if `unclassified_effect_sites` is not
-zero. The current closure is 2,096 typed-lease sites, 1,140 constant-bound
+zero. The current closure is 2,107 typed-lease sites, 1,132 constant-bound
 sites and 408 external/kernel sites. Classification closes discovery debt; it
 does not promote a partial cost-refinement or external-semantics claim to
 mechanized status. Acquisition dominance, queue/task/output handoff,

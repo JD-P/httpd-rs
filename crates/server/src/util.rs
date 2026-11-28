@@ -5,6 +5,9 @@
 //! written.
 
 use std::cell::RefCell;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -94,21 +97,69 @@ pub(crate) fn validate_policy_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Project a filesystem path into its exact semantic component bytes. This is
+/// the intentionally small `std::path` adapter trusted by the Verus path
+/// model: root/normal classification comes from `Path::components`, while all
+/// prefix, join, suffix and ancestor reasoning is performed over the returned
+/// byte vectors in `httpd-rs-verified`.
+pub(crate) fn absolute_path_components(path: &Path) -> Option<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut rooted = false;
+    for component in path.components() {
+        match component {
+            Component::RootDir if !rooted && out.is_empty() => rooted = true,
+            Component::Normal(value) if rooted => out.push(value.as_bytes().to_vec()),
+            // `components()` may normalize harmless current-directory
+            // spellings. Parent traversal is never a stable policy identity.
+            Component::CurDir => {}
+            Component::Prefix(_)
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Normal(_) => return None,
+        }
+    }
+    rooted.then_some(out)
+}
+
+pub(crate) fn relative_path_components(path: &Path) -> Option<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(value) => out.push(value.as_bytes().to_vec()),
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => return None,
+        }
+    }
+    Some(out)
+}
+
 /// Return every ancestor root-to-leaf after enforcing the shared policy-work
 /// bound.  This is the only ancestor-vector constructor used by request-time
 /// configuration and access-file evaluation.
 pub(crate) fn bounded_policy_ancestor_dirs(path: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut dirs = Vec::new();
+    let path_components = absolute_path_components(path).ok_or_else(|| {
+        "filesystem policy path is not an absolute stable component path".to_string()
+    })?;
+    let depths = httpd_rs_verified::path_ancestor_depths(path_components.len());
+    let mut dirs = Vec::with_capacity(depths.len());
     let mut components = 0usize;
     let mut copied = 0usize;
-    let mut current = Some(path);
-    while let Some(ancestor) = current {
-        (components, copied) = next_policy_ancestor_work(ancestor, components, copied)?;
-        dirs.push(ancestor.to_path_buf());
-        current = ancestor.parent();
+    let mut current = PathBuf::from("/");
+    let mut built = 0usize;
+    for depth in depths {
+        if depth > built {
+            if depth != built.saturating_add(1) || built >= path_components.len() {
+                return Err("verified filesystem ancestor sequence is invalid".into());
+            }
+            current.push(OsStr::from_bytes(&path_components[built]));
+            built = depth;
+        }
+        if depth != built {
+            return Err("verified filesystem ancestor sequence regressed".into());
+        }
+        (components, copied) = next_policy_ancestor_work(&current, components, copied)?;
+        dirs.push(current.clone());
     }
-    dirs.reverse();
-    dirs.dedup();
     Ok(dirs)
 }
 
@@ -517,6 +568,7 @@ pub fn parse_http_authority(value: &[u8], default_port: u16) -> Option<(String, 
 mod tests {
     use super::*;
     use crate::verified::normalize_uri_path;
+    use std::os::unix::ffi::OsStringExt;
 
     #[test]
     fn date_roundtrip() {
@@ -650,6 +702,37 @@ mod tests {
                 assert!(path_to_rel(&out).is_some());
             }
         }
+    }
+
+    #[test]
+    fn component_projection_and_verified_ancestor_walk_are_byte_exact() {
+        assert_eq!(
+            absolute_path_components(Path::new("/srv/site/file")),
+            Some(vec![b"srv".to_vec(), b"site".to_vec(), b"file".to_vec()])
+        );
+        assert_eq!(
+            relative_path_components(Path::new("site/file")),
+            Some(vec![b"site".to_vec(), b"file".to_vec()])
+        );
+        assert!(absolute_path_components(Path::new("relative/path")).is_none());
+        assert!(absolute_path_components(Path::new("/srv/../etc")).is_none());
+        assert!(relative_path_components(Path::new("/absolute/path")).is_none());
+        assert!(relative_path_components(Path::new("../escape")).is_none());
+
+        let non_utf8 = PathBuf::from(std::ffi::OsString::from_vec(b"/srv/\xff".to_vec()));
+        assert_eq!(
+            absolute_path_components(&non_utf8),
+            Some(vec![b"srv".to_vec(), vec![0xff]])
+        );
+        assert_eq!(
+            bounded_policy_ancestor_dirs(Path::new("/srv/site/file")).unwrap(),
+            vec![
+                PathBuf::from("/"),
+                PathBuf::from("/srv"),
+                PathBuf::from("/srv/site"),
+                PathBuf::from("/srv/site/file"),
+            ]
+        );
     }
 
     #[test]
