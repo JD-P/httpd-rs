@@ -812,38 +812,6 @@
         "unsafe_boundary_closure",
         "request_resource_effect_closure"
       ],
-      "code": "Ok(unsafe { UnixStream::from_raw_fd(fd) })",
-      "effect": "network",
-      "function": "claim_inherited_unix_stream",
-      "id": "9445a85de3e8b08175c1",
-      "path": "crates/os/src/lib.rs",
-      "status": "audited-gateway"
-    },
-    {
-      "accounting_evidence": [],
-      "closure_contract": "kernel-syscall-contract",
-      "closure_disposition": "external-assumption",
-      "closure_evidence": "the audited OS crate centralizes irreducible kernel effects behind owned descriptors and runtime RLIMIT/cgroup/filesystem backstops",
-      "closure_verification_targets": [
-        "unsafe_boundary_closure",
-        "request_resource_effect_closure"
-      ],
-      "code": "Ok(unsafe { UnixStream::from_raw_fd(fd) })",
-      "effect": "unsafe-ffi-syscall",
-      "function": "claim_inherited_unix_stream",
-      "id": "84704a0ecad2d3001a19",
-      "path": "crates/os/src/lib.rs",
-      "status": "audited-gateway"
-    },
-    {
-      "accounting_evidence": [],
-      "closure_contract": "kernel-syscall-contract",
-      "closure_disposition": "external-assumption",
-      "closure_evidence": "the audited OS crate centralizes irreducible kernel effects behind owned descriptors and runtime RLIMIT/cgroup/filesystem backstops",
-      "closure_verification_targets": [
-        "unsafe_boundary_closure",
-        "request_resource_effect_closure"
-      ],
       "code": "if unsafe { libc::setgroups(0, std::ptr::null()) } != 0 {",
       "effect": "unsafe-ffi-syscall",
       "function": "clear_supplementary_groups",
@@ -1616,6 +1584,54 @@
       "effect": "unsafe-ffi-syscall",
       "function": "duplicate_fd",
       "id": "40f271dd4e7dc90d34be",
+      "path": "crates/os/src/lib.rs",
+      "status": "audited-gateway"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "kernel-syscall-contract",
+      "closure_disposition": "external-assumption",
+      "closure_evidence": "the audited OS crate centralizes irreducible kernel effects behind owned descriptors and runtime RLIMIT/cgroup/filesystem backstops",
+      "closure_verification_targets": [
+        "unsafe_boundary_closure",
+        "request_resource_effect_closure"
+      ],
+      "code": "Ok(UnixStream::from(duplicate))",
+      "effect": "network",
+      "function": "duplicate_inherited_unix_stream",
+      "id": "59a45957dc6e56444243",
+      "path": "crates/os/src/lib.rs",
+      "status": "audited-gateway"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "kernel-syscall-contract",
+      "closure_disposition": "external-assumption",
+      "closure_evidence": "the audited OS crate centralizes irreducible kernel effects behind owned descriptors and runtime RLIMIT/cgroup/filesystem backstops",
+      "closure_verification_targets": [
+        "unsafe_boundary_closure",
+        "request_resource_effect_closure"
+      ],
+      "code": "let duplicate = unsafe { OwnedFd::from_raw_fd(duplicate) };",
+      "effect": "unsafe-ffi-syscall",
+      "function": "duplicate_inherited_unix_stream",
+      "id": "cafaa293ffd4be49c34b",
+      "path": "crates/os/src/lib.rs",
+      "status": "audited-gateway"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "kernel-syscall-contract",
+      "closure_disposition": "external-assumption",
+      "closure_evidence": "the audited OS crate centralizes irreducible kernel effects behind owned descriptors and runtime RLIMIT/cgroup/filesystem backstops",
+      "closure_verification_targets": [
+        "unsafe_boundary_closure",
+        "request_resource_effect_closure"
+      ],
+      "code": "let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, minimum) };",
+      "effect": "unsafe-ffi-syscall",
+      "function": "duplicate_inherited_unix_stream",
+      "id": "fabb9dde403e1bb76680",
       "path": "crates/os/src/lib.rs",
       "status": "audited-gateway"
     },
@@ -75200,10 +75216,10 @@
       "status": "external-source-inventory"
     }
   ],
-  "source_sha256": "44f903f6417de6f37276f05f33b60a7ed93b02ca3279cc158f093b5fb85a9fe3",
+  "source_sha256": "aa1fc475a68a6597d19ce2c9423b4f4375cd3fbed0684ac3e92478dda6a45050",
   "summary": {
     "by_closure_disposition": {
-      "external-assumption": 408,
+      "external-assumption": 409,
       "proved-constant-bound": 1134,
       "typed-lease": 2095
     },
@@ -75216,17 +75232,17 @@
       "network": 37,
       "synchronization": 285,
       "task-process": 46,
-      "unsafe-ffi-syscall": 361
+      "unsafe-ffi-syscall": 362
     },
     "by_status": {
       "accounted-context": 709,
       "accounting-boundary": 63,
-      "audited-gateway": 326,
+      "audited-gateway": 327,
       "external-source-inventory": 199,
       "local-bound-candidate": 15,
       "review-required": 2325
     },
-    "effect_sites": 3637,
+    "effect_sites": 3638,
     "files": 59,
     "unclassified_effect_sites": 0
   }

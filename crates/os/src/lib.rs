@@ -988,13 +988,27 @@ pub fn create_session() -> io::Result<Pid> {
         .map_err(io::Error::from)
 }
 
-pub fn claim_inherited_unix_stream(fd: RawFd) -> io::Result<UnixStream> {
-    // Validate the untrusted argv-provided number before constructing any
-    // I/O-safety type from it. F_GETFD reports EBADF for a closed descriptor.
+/// Duplicates an inherited Unix stream descriptor without claiming ownership
+/// of the caller's descriptor.
+///
+/// The inherited descriptor remains open in this process and is marked
+/// close-on-exec. The returned stream exclusively owns a fresh close-on-exec
+/// duplicate, so callers may safely retain an existing Rust owner for `fd`.
+pub fn duplicate_inherited_unix_stream(fd: RawFd) -> io::Result<UnixStream> {
+    // Validate the untrusted argv-provided number and prevent the inherited
+    // descriptor itself from reaching a subsequently exec'd CGI program.
     set_cloexec_raw(fd, true)?;
-    // SAFETY[OS085]: after exec the validated inherited descriptor has no
-    // other Rust owner; ownership is transferred exactly once to UnixStream.
-    Ok(unsafe { UnixStream::from_raw_fd(fd) })
+    // SAFETY[OS090]: F_DUPFD_CLOEXEC consumes only scalar descriptor values;
+    // on success it returns a fresh descriptor not owned by any Rust value.
+    let minimum = FIRST_NONSTANDARD_FD as i32;
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, minimum) };
+    if duplicate < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY[OS091]: duplicate is a fresh successful fcntl result and
+    // ownership is transferred exactly once into OwnedFd.
+    let duplicate = unsafe { OwnedFd::from_raw_fd(duplicate) };
+    Ok(UnixStream::from(duplicate))
 }
 
 pub fn daemonize() -> io::Result<()> {
@@ -1239,9 +1253,16 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     #[test]
-    fn inherited_descriptor_is_validated_before_ownership_is_claimed() {
-        let error = claim_inherited_unix_stream(-1).unwrap_err();
+    fn inherited_descriptor_is_duplicated_without_claiming_caller_ownership() {
+        let error = duplicate_inherited_unix_stream(-1).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+
+        let (original, _peer) = UnixStream::pair().unwrap();
+        let original_fd = original.as_raw_fd();
+        let duplicate = duplicate_inherited_unix_stream(original_fd).unwrap();
+        assert_ne!(duplicate.as_raw_fd(), original_fd);
+        drop(duplicate);
+        set_cloexec(original.as_fd(), false).unwrap();
     }
 
     #[test]

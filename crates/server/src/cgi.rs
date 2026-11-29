@@ -982,7 +982,7 @@ pub fn worker_main(
 }
 
 fn stream_from_fd(fd: i32) -> Option<UnixStream> {
-    httpd_rs_os::claim_inherited_unix_stream(fd).ok()
+    httpd_rs_os::duplicate_inherited_unix_stream(fd).ok()
 }
 
 fn worker_request(stream: &mut UnixStream) -> Result<bool, String> {
