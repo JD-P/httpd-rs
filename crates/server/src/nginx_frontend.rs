@@ -61,7 +61,7 @@ struct SourceAggregate {
 }
 
 impl SourceAggregate {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     fn document(certificate: httpd_rs_verified::NginxDocumentCertificate) -> Self {
         Self {
             bytes: certificate.source_bytes,
