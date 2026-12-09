@@ -163,35 +163,39 @@ pub(crate) fn bounded_policy_ancestor_dirs(path: &Path) -> Result<Vec<PathBuf>, 
     Ok(dirs)
 }
 
-pub fn expand_regex_captures(
+pub fn expand_regex_capture_bytes(
     template: &str,
+    subject: &[u8],
     captures: &httpd_rs_pcre2::bytes::Captures<'_>,
-) -> Option<String> {
+) -> Option<httpd_rs_verified::RegexCaptureExpansion> {
     if template.len() > MAX_CAPTURE_EXPANSION_BYTES || captures.len() > MAX_CAPTURE_GROUPS {
         return None;
     }
-    let mut expanded = template.to_string();
-    for index in (0..captures.len()).rev() {
-        let marker = format!("${index}");
-        let value = captures
-            .get(index)
-            .map(|matched| String::from_utf8_lossy(matched.as_bytes()))
-            .unwrap_or_default();
-        let occurrences = expanded.match_indices(&marker).count();
-        if occurrences == 0 {
-            continue;
-        }
-        let next = httpd_rs_verified::capture_expansion_len(
-            expanded.len() as u64,
-            occurrences as u64,
-            marker.len() as u64,
-            value.len() as u64,
-            MAX_CAPTURE_EXPANSION_BYTES as u64,
-        )?;
-        let _next = usize::try_from(next).ok()?;
-        expanded = expanded.replace(&marker, value.as_ref());
+    let mut projected = Vec::with_capacity(captures.len());
+    for index in 0..captures.len() {
+        let capture = match captures.get(index) {
+            Some(matched) => Some(httpd_rs_verified::project_regex_capture(
+                subject,
+                matched.start(),
+                matched.end(),
+            )?),
+            None => None,
+        };
+        projected.push(capture);
     }
-    Some(expanded)
+    httpd_rs_verified::expand_regex_capture_template(
+        template.as_bytes(),
+        &projected,
+        MAX_CAPTURE_EXPANSION_BYTES,
+    )
+}
+
+pub fn expand_regex_captures(
+    template: &str,
+    subject: &[u8],
+    captures: &httpd_rs_pcre2::bytes::Captures<'_>,
+) -> Option<String> {
+    String::from_utf8(expand_regex_capture_bytes(template, subject, captures)?.into_bytes()).ok()
 }
 
 /// Format a Unix timestamp as an IMF-fixdate (RFC 9110 §5.6.7), e.g.
@@ -831,12 +835,29 @@ mod tests {
         let input = format!("/{}", "x".repeat(8190));
         let captures = regex.captures(input.as_bytes()).unwrap();
         assert_eq!(
-            expand_regex_captures("/safe/$1", &captures).unwrap(),
+            expand_regex_captures("/safe/$1", input.as_bytes(), &captures).unwrap(),
             format!("/safe/{}", "x".repeat(8190))
         );
         let amplification = "$1".repeat(16);
-        assert!(expand_regex_captures(&amplification, &captures).is_none());
+        assert!(expand_regex_captures(&amplification, input.as_bytes(), &captures).is_none());
         let oversized_template = "x".repeat(MAX_CAPTURE_EXPANSION_BYTES + 1);
-        assert!(expand_regex_captures(&oversized_template, &captures).is_none());
+        assert!(expand_regex_captures(&oversized_template, input.as_bytes(), &captures).is_none());
+
+        // Capture output is data, not a second replacement program. The old
+        // descending `String::replace` loop reinterpreted `$1` introduced by
+        // `$2`, allowing request bytes to select another capture.
+        let nested = crate::apache_regex::Regex::new("^/([^/]+)/(.+)$").unwrap();
+        let nested_input = b"/safe/$1";
+        let nested_captures = nested.captures(nested_input).unwrap();
+        assert_eq!(
+            expand_regex_captures("/root/$2", nested_input, &nested_captures).unwrap(),
+            "/root/$1"
+        );
+        // Apache replacement syntax is `$0` through `$9`; `$10` is `$1`
+        // followed by a literal zero, not an unbounded capture index.
+        assert_eq!(
+            expand_regex_captures("/root/$10", nested_input, &nested_captures).unwrap(),
+            "/root/safe0"
+        );
     }
 }

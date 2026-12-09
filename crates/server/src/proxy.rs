@@ -1443,7 +1443,9 @@ pub fn match_target_req(
             .unwrap_or_else(|| url_path.to_string());
         let captured = captured.trim_start_matches('/');
         let replaces = (0..caps.len()).any(|index| rule.backend.contains(&format!("${index}")));
-        let Some(raw) = crate::util::expand_regex_captures(&rule.backend, &caps) else {
+        let Some(raw) =
+            crate::util::expand_regex_captures(&rule.backend, url_path.as_bytes(), &caps)
+        else {
             if let Some(req) = req {
                 let _ = req.charge_policy_expansion(u64::MAX);
             }

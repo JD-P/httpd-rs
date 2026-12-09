@@ -6954,6 +6954,69 @@ pub proof fn every_prepared_handler_has_bounded_dynamic_admission(kind: Prepared
 {
 }
 
+/// A WebSocket tunnel is not a second routing implementation.  It may consume
+/// a prepared proxy plan only when the ordinary dispatch finalizer directly
+/// contains that proxy handler and every connection, selected-path, and
+/// backend identity still agrees with the request being upgraded.
+pub open spec fn websocket_plan_projection_spec(
+    ordinary_dispatch_finalizer: bool,
+    proxy_handler: bool,
+    connection_identity_matches: bool,
+    selected_path_matches: bool,
+    selected_backend_matches: bool,
+) -> bool {
+    ordinary_dispatch_finalizer
+        && proxy_handler
+        && connection_identity_matches
+        && selected_path_matches
+        && selected_backend_matches
+}
+
+pub fn websocket_plan_projection_admit(
+    ordinary_dispatch_finalizer: bool,
+    proxy_handler: bool,
+    connection_identity_matches: bool,
+    selected_path_matches: bool,
+    selected_backend_matches: bool,
+) -> (admit: bool)
+    ensures admit == websocket_plan_projection_spec(
+        ordinary_dispatch_finalizer,
+        proxy_handler,
+        connection_identity_matches,
+        selected_path_matches,
+        selected_backend_matches,
+    ),
+{
+    ordinary_dispatch_finalizer
+        && proxy_handler
+        && connection_identity_matches
+        && selected_path_matches
+        && selected_backend_matches
+}
+
+pub proof fn admitted_websocket_plan_is_one_ordinary_proxy_plan(
+    ordinary_dispatch_finalizer: bool,
+    proxy_handler: bool,
+    connection_identity_matches: bool,
+    selected_path_matches: bool,
+    selected_backend_matches: bool,
+)
+    requires websocket_plan_projection_spec(
+        ordinary_dispatch_finalizer,
+        proxy_handler,
+        connection_identity_matches,
+        selected_path_matches,
+        selected_backend_matches,
+    ),
+    ensures
+        ordinary_dispatch_finalizer,
+        proxy_handler,
+        connection_identity_matches,
+        selected_path_matches,
+        selected_backend_matches,
+{
+}
+
 /// A policy worker may continue into a prepared dynamic handler only from a
 /// strict sub-pool. This preserves a non-empty policy/static reserve even when
 /// every lent worker is blocked in an external backend.
@@ -8154,6 +8217,218 @@ pub fn capture_expansion_len(
         None => return None,
     };
     if length > limit { None } else { Some(length) }
+}
+
+/// One capture range projected from the matcher-owned subject.  The byte
+/// vector is private so ordinary Rust callers cannot manufacture capture
+/// contents independently of the reported subject span.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProjectedRegexCapture {
+    bytes: Vec<u8>,
+    start: usize,
+    end: usize,
+}
+
+impl ProjectedRegexCapture {
+    pub closed spec fn bytes_spec(&self) -> Seq<u8> {
+        self.bytes@
+    }
+
+    pub closed spec fn start_spec(&self) -> usize {
+        self.start
+    }
+
+    pub closed spec fn end_spec(&self) -> usize {
+        self.end
+    }
+
+    pub fn as_bytes(&self) -> (bytes: &[u8])
+        ensures bytes@ == self.bytes_spec(),
+    {
+        &self.bytes
+    }
+
+    pub fn start(&self) -> usize {
+        self.start
+    }
+
+    pub fn end(&self) -> usize {
+        self.end
+    }
+}
+
+/// Copy the exact subject span reported for one capture.  Regex-language
+/// matching remains the dependency contract, but no later mapping operation
+/// may substitute bytes other than this in-bounds slice.
+pub fn project_regex_capture(
+    subject: &[u8],
+    start: usize,
+    end: usize,
+) -> (capture: Option<ProjectedRegexCapture>)
+    ensures match capture {
+        Some(value) => {
+            &&& start <= end <= subject.len()
+            &&& value.start_spec() == start
+            &&& value.end_spec() == end
+            &&& value.bytes_spec() == subject@.subrange(start as int, end as int)
+        }
+        None => start > end || end > subject.len(),
+    },
+{
+    if start > end || end > subject.len() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(end - start);
+    bytes.extend_from_slice(&subject[start..end]);
+    Some(ProjectedRegexCapture { bytes, start, end })
+}
+
+pub open spec fn projected_capture_value_spec(
+    captures: Seq<Option<ProjectedRegexCapture>>,
+    index: int,
+) -> Seq<u8> {
+    if index < 0 || index >= captures.len() {
+        Seq::empty()
+    } else {
+        match captures[index] {
+            Some(value) => value.bytes_spec(),
+            None => Seq::empty(),
+        }
+    }
+}
+
+/// Apache replacement strings recognize exactly `$0` through `$9`.  Capture
+/// bytes are output data, never replacement syntax, so expansion is a single
+/// left-to-right pass rather than a sequence of recursive string replaces.
+pub open spec fn regex_capture_template_spec(
+    template: Seq<u8>,
+    start: int,
+    captures: Seq<Option<ProjectedRegexCapture>>,
+) -> Seq<u8>
+    decreases template.len() - start,
+{
+    if start >= template.len() {
+        Seq::empty()
+    } else if start + 1 < template.len()
+        && template[start] == b'$'
+        && template[start + 1] >= b'0'
+        && template[start + 1] <= b'9'
+    {
+        let index = (template[start + 1] - b'0') as int;
+        projected_capture_value_spec(captures, index)
+            + regex_capture_template_spec(template, start + 2, captures)
+    } else {
+        seq![template[start]] + regex_capture_template_spec(template, start + 1, captures)
+    }
+}
+
+/// Opaque successful expansion.  Callers can consume its exact bytes, but
+/// cannot manufacture the completion certificate independently of the
+/// verified template walk.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RegexCaptureExpansion {
+    bytes: Vec<u8>,
+    template_len: usize,
+    capture_count: usize,
+    complete: bool,
+}
+
+impl RegexCaptureExpansion {
+    pub closed spec fn bytes_spec(&self) -> Seq<u8> {
+        self.bytes@
+    }
+
+    pub closed spec fn template_len_spec(&self) -> usize {
+        self.template_len
+    }
+
+    pub closed spec fn capture_count_spec(&self) -> usize {
+        self.capture_count
+    }
+
+    pub closed spec fn complete_spec(&self) -> bool {
+        self.complete
+    }
+
+    pub fn as_bytes(&self) -> (bytes: &[u8])
+        ensures bytes@ == self.bytes_spec(),
+    {
+        &self.bytes
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    pub fn template_len(&self) -> usize {
+        self.template_len
+    }
+
+    pub fn capture_count(&self) -> usize {
+        self.capture_count
+    }
+}
+
+/// Executable, byte-exact refinement of regex capture substitution.  `None`
+/// is fail-closed resource rejection; every successful result is exactly the
+/// declared single-pass specification and is within the caller's limit.
+pub fn expand_regex_capture_template(
+    template: &[u8],
+    captures: &[Option<ProjectedRegexCapture>],
+    limit: usize,
+) -> (expanded: Option<RegexCaptureExpansion>)
+    ensures match expanded {
+        Some(value) => {
+            &&& value.bytes_spec() == regex_capture_template_spec(template@, 0, captures@)
+            &&& value.bytes_spec().len() <= limit
+            &&& value.template_len_spec() == template.len()
+            &&& value.capture_count_spec() == captures.len()
+            &&& value.complete_spec()
+        }
+        None => true,
+    },
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < template.len()
+        invariant
+            i <= template.len(),
+            out@ + regex_capture_template_spec(template@, i as int, captures@)
+                == regex_capture_template_spec(template@, 0, captures@),
+            out.len() <= limit,
+        decreases template.len() - i,
+    {
+        if i + 1 < template.len()
+            && template[i] == b'$'
+            && template[i + 1] >= b'0'
+            && template[i + 1] <= b'9'
+        {
+            let index = (template[i + 1] - b'0') as usize;
+            if index < captures.len() {
+                match &captures[index] {
+                    Some(capture) => {
+                        if !rewrite_expansion_append(&mut out, capture.as_bytes(), limit) {
+                            return None;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            i = i + 2;
+        } else {
+            let byte = [template[i]];
+            if !rewrite_expansion_append(&mut out, &byte, limit) {
+                return None;
+            }
+            i = i + 1;
+        }
+    }
+    Some(RegexCaptureExpansion {
+        bytes: out,
+        template_len: template.len(),
+        capture_count: captures.len(),
+        complete: true,
+    })
 }
 
 /// A request-body prefix remains resident in memory only while the exact
@@ -26495,6 +26770,420 @@ pub fn request_path_layers_admit(evidence: RequestPathRefinement) -> (admit: boo
 }
 
 // ---------------------------------------------------------------------------
+// Concrete Alias/AliasMatch winner refinement
+// ---------------------------------------------------------------------------
+
+pub open spec fn byte_prefix_spec(value: Seq<u8>, prefix: Seq<u8>) -> bool {
+    prefix.len() <= value.len()
+        && value.subrange(0, prefix.len() as int) == prefix
+}
+
+fn byte_prefix(value: &[u8], prefix: &[u8]) -> (matches: bool)
+    ensures matches == byte_prefix_spec(value@, prefix@),
+{
+    if prefix.len() > value.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < prefix.len()
+        invariant
+            i <= prefix.len(),
+            prefix.len() <= value.len(),
+            forall|j: int| 0 <= j < i ==> value@[j] == prefix@[j],
+        decreases prefix.len() - i,
+    {
+        if value[i] != prefix[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    assert(value@.subrange(0, prefix@.len() as int) =~= prefix@);
+    true
+}
+
+proof fn equal_length_non_prefix_are_unequal(value: Seq<u8>, prefix: Seq<u8>)
+    requires
+        value.len() == prefix.len(),
+        !byte_prefix_spec(value, prefix),
+    ensures value != prefix,
+{
+    if value == prefix {
+        assert(value.subrange(0, prefix.len() as int) == prefix);
+        assert(byte_prefix_spec(value, prefix));
+    }
+}
+
+pub open spec fn exact_prefix_spec(value: Seq<u8>, prefix: Seq<u8>, end: int) -> bool {
+    0 <= end <= prefix.len()
+        && value.len() == end
+        && value == prefix.subrange(0, end)
+}
+
+fn exact_prefix(value: &[u8], prefix: &[u8], end: usize) -> (matches: bool)
+    requires end <= prefix.len(),
+    ensures matches == exact_prefix_spec(value@, prefix@, end as int),
+{
+    if value.len() != end {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < end
+        invariant
+            i <= end,
+            end <= prefix.len(),
+            value.len() == end,
+            forall|j: int| 0 <= j < i ==> value@[j] == prefix@[j],
+        decreases end - i,
+    {
+        if value[i] != prefix[i] {
+            assert(value@ != prefix@.subrange(0, end as int)) by {
+                if value@ == prefix@.subrange(0, end as int) {
+                    assert(value@[i as int] == prefix@[i as int]);
+                }
+            }
+            return false;
+        }
+        i = i + 1;
+    }
+    assert(value@ =~= prefix@.subrange(0, end as int));
+    true
+}
+
+pub open spec fn trim_trailing_slash_index(value: Seq<u8>, end: int) -> int
+    recommends 0 <= end <= value.len(),
+    decreases end,
+{
+    if end > 0 && value[end - 1] == b'/' {
+        trim_trailing_slash_index(value, end - 1)
+    } else {
+        end
+    }
+}
+
+pub open spec fn trim_leading_slash_index(value: Seq<u8>, start: int) -> int
+    recommends 0 <= start <= value.len(),
+    decreases value.len() - start,
+{
+    if start < value.len() && value[start] == b'/' {
+        trim_leading_slash_index(value, start + 1)
+    } else {
+        start
+    }
+}
+
+fn trim_leading_slash_start(value: &[u8], start: usize) -> (trimmed: usize)
+    requires start <= value.len(),
+    ensures
+        start <= trimmed <= value.len(),
+        trimmed as int == trim_leading_slash_index(value@, start as int),
+{
+    let mut trimmed = start;
+    while trimmed < value.len() && value[trimmed] == b'/'
+        invariant
+            start <= trimmed <= value.len(),
+            trim_leading_slash_index(value@, trimmed as int)
+                == trim_leading_slash_index(value@, start as int),
+        decreases value.len() - trimmed,
+    {
+        trimmed = trimmed + 1;
+    }
+    trimmed
+}
+
+pub open spec fn alias_prefix_remainder_spec(
+    alias: Seq<u8>,
+    url: Seq<u8>,
+) -> Option<int> {
+    if alias.len() > 0 && alias[alias.len() - 1] == b'/' {
+        if byte_prefix_spec(url, alias) {
+            Some(alias.len() as int)
+        } else {
+            let trimmed = trim_trailing_slash_index(alias, alias.len() as int);
+            if url == alias.subrange(0, trimmed) {
+                Some(url.len() as int)
+            } else {
+                None
+            }
+        }
+    } else if url == alias {
+        Some(alias.len() as int)
+    } else if byte_prefix_spec(url, alias)
+        && alias.len() < url.len()
+        && url[alias.len() as int] == b'/'
+    {
+        Some(alias.len() as int)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AliasPrefixRefinement {
+    alias_len: usize,
+    subject_len: usize,
+    remainder_start: usize,
+    relative_start: usize,
+    complete: bool,
+}
+
+impl AliasPrefixRefinement {
+    pub closed spec fn alias_len_spec(&self) -> usize {
+        self.alias_len
+    }
+
+    pub closed spec fn subject_len_spec(&self) -> usize {
+        self.subject_len
+    }
+
+    pub closed spec fn remainder_start_spec(&self) -> usize {
+        self.remainder_start
+    }
+
+    pub closed spec fn relative_start_spec(&self) -> usize {
+        self.relative_start
+    }
+
+    pub closed spec fn complete_spec(&self) -> bool {
+        self.complete
+    }
+
+    pub fn remainder_start(&self) -> usize {
+        self.remainder_start
+    }
+}
+
+fn alias_prefix_refinement(
+    alias_len: usize,
+    url: &[u8],
+    remainder_start: usize,
+) -> (result: (usize, AliasPrefixRefinement))
+    requires remainder_start <= url.len(),
+    ensures
+        result.0 == result.1.relative_start,
+        result.0 as int == trim_leading_slash_index(url@, remainder_start as int),
+        result.0 <= url.len(),
+        result.1.alias_len == alias_len,
+        result.1.subject_len == url.len(),
+        result.1.remainder_start == remainder_start,
+        result.1.complete,
+{
+    let relative_start = trim_leading_slash_start(url, remainder_start);
+    (relative_start, AliasPrefixRefinement {
+        alias_len,
+        subject_len: url.len(),
+        remainder_start,
+        relative_start,
+        complete: true,
+    })
+}
+
+/// Exact executable prefix matcher used by `Alias` and `ScriptAlias`.
+/// Success identifies the byte offset of the untouched URL suffix; failure
+/// proves that neither the exact nor component-boundary form matched.
+pub fn alias_prefix_remainder_refined(
+    alias: &[u8],
+    url: &[u8],
+) -> (result: Option<(usize, AliasPrefixRefinement)>)
+    ensures match result {
+        Some((start, certificate)) => {
+            &&& alias_prefix_remainder_spec(alias@, url@)
+                == Some(certificate.remainder_start_spec() as int)
+            &&& start <= url.len()
+            &&& certificate.alias_len_spec() == alias.len()
+            &&& certificate.subject_len_spec() == url.len()
+            &&& certificate.relative_start_spec() == start
+            &&& start as int == trim_leading_slash_index(
+                url@, certificate.remainder_start_spec() as int,
+            )
+            &&& certificate.complete_spec()
+        }
+        None => alias_prefix_remainder_spec(alias@, url@).is_none(),
+    },
+{
+    if !alias.is_empty() && alias[alias.len() - 1] == b'/' {
+        if byte_prefix(url, alias) {
+            return Some(alias_prefix_refinement(alias.len(), url, alias.len()));
+        }
+        let mut trimmed = alias.len();
+        while trimmed > 0 && alias[trimmed - 1] == b'/'
+            invariant
+                trimmed <= alias.len(),
+                trim_trailing_slash_index(alias@, trimmed as int)
+                    == trim_trailing_slash_index(alias@, alias@.len() as int),
+            decreases trimmed,
+        {
+            trimmed = trimmed - 1;
+        }
+        assert(trimmed as int == trim_trailing_slash_index(alias@, alias@.len() as int));
+        if url.len() == trimmed {
+            if exact_prefix(url, alias, trimmed) {
+                assert(url@ == alias@.subrange(0, trimmed as int));
+                return Some(alias_prefix_refinement(alias.len(), url, url.len()));
+            }
+            assert(url@ != alias@.subrange(0, trimmed as int));
+        } else {
+            assert(url@.len() != alias@.subrange(0, trimmed as int).len());
+            assert(url@ != alias@.subrange(0, trimmed as int));
+        }
+        assert(alias_prefix_remainder_spec(alias@, url@).is_none());
+        return None;
+    }
+    if url.len() == alias.len() {
+        if byte_prefix(url, alias) {
+            assert(url@ == alias@);
+            return Some(alias_prefix_refinement(alias.len(), url, alias.len()));
+        }
+        proof {
+            equal_length_non_prefix_are_unequal(url@, alias@);
+        }
+        assert(url@ != alias@);
+    } else {
+        assert(url@ != alias@);
+    }
+    let prefix = byte_prefix(url, alias);
+    if prefix && alias.len() < url.len() && url[alias.len()] == b'/' {
+        return Some(alias_prefix_refinement(alias.len(), url, alias.len()));
+    }
+    assert(!byte_prefix_spec(url@, alias@)
+        || alias@.len() >= url@.len()
+        || url@[alias@.len() as int] != b'/');
+    assert(alias_prefix_remainder_spec(alias@, url@).is_none());
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RequestMappingRefinement {
+    kind: RequestMappingWinnerKind,
+    subject_len: usize,
+    output_len: usize,
+    capture_count: usize,
+    complete: bool,
+}
+
+impl RequestMappingRefinement {
+    pub closed spec fn kind_spec(&self) -> RequestMappingWinnerKind {
+        self.kind
+    }
+
+    pub closed spec fn subject_len_spec(&self) -> usize {
+        self.subject_len
+    }
+
+    pub closed spec fn output_len_spec(&self) -> usize {
+        self.output_len
+    }
+
+    pub closed spec fn capture_count_spec(&self) -> usize {
+        self.capture_count
+    }
+
+    pub closed spec fn complete_spec(&self) -> bool {
+        self.complete
+    }
+}
+
+pub fn prefix_mapping_refinement(
+    certificate: AliasPrefixRefinement,
+) -> (refinement: RequestMappingRefinement)
+    requires
+        certificate.complete_spec(),
+        certificate.relative_start_spec() <= certificate.subject_len_spec(),
+    ensures
+        refinement.kind_spec() == RequestMappingWinnerKind::PrefixAlias,
+        refinement.subject_len_spec() == certificate.subject_len_spec(),
+        refinement.output_len_spec()
+            == certificate.subject_len_spec() - certificate.relative_start_spec(),
+        refinement.capture_count_spec() == 0,
+        refinement.complete_spec(),
+{
+    RequestMappingRefinement {
+        kind: RequestMappingWinnerKind::PrefixAlias,
+        subject_len: certificate.subject_len,
+        output_len: certificate.subject_len - certificate.relative_start,
+        capture_count: 0,
+        complete: true,
+    }
+}
+
+pub fn regex_mapping_refinement(
+    subject_len: usize,
+    expansion: &RegexCaptureExpansion,
+) -> (refinement: RequestMappingRefinement)
+    requires expansion.complete_spec(),
+    ensures
+        refinement.kind_spec() == RequestMappingWinnerKind::RegexAlias,
+        refinement.subject_len_spec() == subject_len,
+        refinement.output_len_spec() == expansion.bytes_spec().len(),
+        refinement.capture_count_spec() == expansion.capture_count_spec(),
+        refinement.complete_spec(),
+{
+    RequestMappingRefinement {
+        kind: RequestMappingWinnerKind::RegexAlias,
+        subject_len,
+        output_len: expansion.bytes.len(),
+        capture_count: expansion.capture_count,
+        complete: true,
+    }
+}
+
+pub fn document_root_mapping_refinement(
+    subject_len: usize,
+) -> (refinement: RequestMappingRefinement)
+    ensures
+        refinement.kind_spec() == RequestMappingWinnerKind::DocumentRoot,
+        refinement.subject_len_spec() == subject_len,
+        refinement.output_len_spec() == subject_len,
+        refinement.capture_count_spec() == 0,
+        refinement.complete_spec(),
+{
+    RequestMappingRefinement {
+        kind: RequestMappingWinnerKind::DocumentRoot,
+        subject_len,
+        output_len: subject_len,
+        capture_count: 0,
+        complete: true,
+    }
+}
+
+pub fn request_mapping_refinement_admit(
+    refinement: RequestMappingRefinement,
+    kind: RequestMappingWinnerKind,
+) -> (admit: bool)
+    ensures admit == (
+        refinement.complete_spec()
+            && request_mapping_kind_eq_spec(refinement.kind_spec(), kind)
+    ),
+{
+    refinement.complete && request_mapping_kind_eq(refinement.kind, kind)
+}
+
+pub open spec fn request_mapping_kind_eq_spec(
+    left: RequestMappingWinnerKind,
+    right: RequestMappingWinnerKind,
+) -> bool {
+    match (left, right) {
+        (RequestMappingWinnerKind::DocumentRoot, RequestMappingWinnerKind::DocumentRoot)
+        | (RequestMappingWinnerKind::PrefixAlias, RequestMappingWinnerKind::PrefixAlias)
+        | (RequestMappingWinnerKind::RegexAlias, RequestMappingWinnerKind::RegexAlias) => true,
+        _ => false,
+    }
+}
+
+pub fn request_mapping_kind_eq(
+    left: RequestMappingWinnerKind,
+    right: RequestMappingWinnerKind,
+) -> (same: bool)
+    ensures same == request_mapping_kind_eq_spec(left, right),
+{
+    match (left, right) {
+        (RequestMappingWinnerKind::DocumentRoot, RequestMappingWinnerKind::DocumentRoot)
+        | (RequestMappingWinnerKind::PrefixAlias, RequestMappingWinnerKind::PrefixAlias)
+        | (RequestMappingWinnerKind::RegexAlias, RequestMappingWinnerKind::RegexAlias) => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Immutable RequestPlan construction
 // ---------------------------------------------------------------------------
 
@@ -26872,6 +27561,7 @@ pub fn request_plan_bind_mapping(
     mapping_slot: u64,
     mapping_kind: RequestMappingWinnerKind,
     mapping_scan: RequestMappingScanState,
+    mapping_refinement: RequestMappingRefinement,
     mapping_uses_canonical_target: bool,
     route_scope_bound: bool,
 ) -> (next: Option<RequestPlanConstructionState>)
@@ -26897,6 +27587,7 @@ pub fn request_plan_bind_mapping(
         RequestPlanConstructionPhase::Vhost
             if mapping_uses_canonical_target
                 && route_scope_bound
+                && request_mapping_refinement_admit(mapping_refinement, mapping_kind)
                 && request_mapping_selection_admit(
                     mapping_kind, mapping_slot, mapping_scan,
                 ) => {

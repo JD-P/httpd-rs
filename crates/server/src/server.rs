@@ -19,8 +19,6 @@ use crate::http::{
 use crate::log::{AccessEntry, Logger};
 use crate::proxy;
 use crate::request_plan::{CanonicalTarget, RequestPlan};
-use crate::util::is_canonical_path;
-use crate::verified::{normalize_uri_path, percent_decode_path};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
@@ -960,6 +958,7 @@ fn write_ws_error<C: ResponseWrite>(
     Ok(())
 }
 
+#[cfg(test)]
 fn write_ws_response<C: ResponseWrite>(
     stream: &mut C,
     cfg: &Config,
@@ -1197,364 +1196,112 @@ fn handle_connection_inner<C: Conn + ResponseWrite>(
         let remote_ip = peer.ip().to_string();
         let bytes_in = req.target.len() as u64 + req.body_len();
 
-        // WebSocket upgrades need the raw connection after the 101 response;
-        // the normal Response pipeline only supports buffered bodies.
+        // A WebSocket upgrade consumes the ordinary route compiler's direct
+        // prepared proxy plan. It never repeats canonicalization, rewrite,
+        // mapping, access-file, method, or authorization decisions here.
+        let mut routed_response = None;
         if proxy::is_websocket(&req) {
             if !proxy::websocket_negotiation_offer_valid(&req) {
-                let _ = write_ws_error(stream, &cfg, 400, b"bad WebSocket negotiation offer");
+                let _ = write_ws_error(stream, cfg, 400, b"bad WebSocket negotiation offer");
                 return Ok(false);
             }
-            // Upgrade routing performs scope evaluation, access-file parsing,
-            // rewrite processing and proxy authorization before ordinary
-            // dispatch. Bind those helpers to the same validated request
-            // hierarchy instead of letting them fail closed or create a
-            // second, protocol-specific resource scope.
-            let resource_context = req
-                .resource_context()
-                .cloned()
-                .unwrap_or_else(|| cfg.resource_budget.context(peer.ip()));
-            let _resource_context_guard = crate::resource::enter_resource_context(resource_context);
-            let _request_scope_context = req
-                .request_scope()
-                .cloned()
-                .map(crate::resource::enter_current_request_scope);
-            let host = host_header(&req).unwrap_or("");
-            let vhost = cfg.select_vhost(
-                local_ip.parse().ok(),
-                local_port,
-                if host.is_empty() { None } else { Some(host) },
-            );
-            let ws_server_name = server_name_for_public(&cfg, &req, &local_ip, local_port);
-            let _ws_server_name_guard = crate::expr::set_server_name(&ws_server_name);
-            // The upgrade path must use the same canonical path as ordinary
-            // dispatch.  Raw paths containing dot segments or encoded
-            // separators would otherwise let the proxy/ACL see a different
-            // resource from the one the upstream eventually resolves.
-            let allow_encoded = cfg.encoded_slashes == EncodedSlashes::On;
-            let decoded = match percent_decode_path(&req.raw_path, allow_encoded) {
-                Some(d) => d,
-                None => {
-                    let _ = write_ws_error(stream, &cfg, 400, b"bad request path");
-                    return Ok(false);
-                }
-            };
-            let norm = match normalize_uri_path(&decoded) {
-                Some(n)
-                    if httpd_rs_verified::canonical_path_text_admit(
-                        is_canonical_path(&n),
-                        std::str::from_utf8(&n).is_ok(),
-                    ) =>
-                {
-                    n
-                }
-                _ => {
-                    let _ = write_ws_error(stream, &cfg, 400, b"bad request path");
-                    return Ok(false);
-                }
-            };
-            let trailing_slash = decoded.len() > 1 && decoded.ends_with(b"/");
-            let mut url_path = match String::from_utf8(norm.clone()) {
-                Ok(path) => path,
-                Err(_) => {
-                    let _ = write_ws_error(stream, &cfg, 400, b"request path is not UTF-8");
-                    return Ok(false);
-                }
-            };
-            if trailing_slash && url_path != "/" {
-                url_path.push('/');
-            }
-            let Some(canonical) = CanonicalTarget::from_normalized(norm.clone(), url_path.clone())
-            else {
-                let _ = write_ws_error(stream, &cfg, 400, b"bad request path");
-                return Ok(false);
-            };
-            let (url_root, url_fs_hint) = url_mapping_hint(&cfg, vhost, &canonical);
-            let (url_scope, url_conditionals) = cfg.url_translation_scope_req_deferred(
-                vhost,
-                &url_fs_hint,
-                &url_path,
-                &req,
-                peer.ip(),
-            );
-            // WebSocket upgrade dispatch may move this scope into its
-            // long-lived authorization plan. Keep the ordinary request hot
-            // path shared and materialize an owned copy only for upgrades.
-            let mut url_scope = url_scope.as_ref().clone();
-            crate::policy_ref::apply_conditionals(
-                &cfg,
-                vhost,
-                &mut url_scope,
-                &url_conditionals,
-                &url_fs_hint,
-                &url_path,
-                &req,
-                peer.ip(),
-            );
-            let url_rewrite_ctx = crate::rewrite::Context {
-                url_path: &url_path,
-                fs_path: &url_fs_hint,
-                docroot: &url_root,
-                server_root: &cfg.server_root,
-                query: &req.query,
-                peer: peer.ip(),
-                port: local_port,
-                https: tls,
-                server_name: &server_name_for_public(&cfg, &req, &local_ip, local_port),
-            };
-            let direct_target = match crate::rewrite::process(&url_scope, &req, &url_rewrite_ctx) {
-                crate::rewrite::Outcome::None => {
-                    proxy::match_target_req(&cfg, &url_scope, &url_path, Some(&req))
-                }
-                crate::rewrite::Outcome::Forbidden => {
-                    let _ = write_ws_error(stream, &cfg, 403, b"forbidden");
-                    return Ok(false);
-                }
-                crate::rewrite::Outcome::Gone => {
-                    let _ = write_ws_error(stream, &cfg, 410, b"gone");
-                    return Ok(false);
-                }
-                crate::rewrite::Outcome::Error(error) => {
-                    eprintln!("httpd-rs: websocket URL rewrite error: {error}");
-                    let _ = write_ws_error(stream, &cfg, 500, b"rewrite error");
-                    return Ok(false);
-                }
-                crate::rewrite::Outcome::Redirect { .. } => {
-                    let _ = write_ws_error(stream, &cfg, 403, b"upgrade redirect unsupported");
-                    return Ok(false);
-                }
-                crate::rewrite::Outcome::Internal { .. } => {
-                    let _ = write_ws_error(stream, &cfg, 403, b"upgrade rewrite unsupported");
-                    return Ok(false);
-                }
-                crate::rewrite::Outcome::Proxy { url, effects } => {
-                    apply_rewrite_effects(&mut url_scope, &effects);
-                    match proxy::target_from_url(&cfg, &url_scope, &url, &req) {
-                        Some(target) => Some(target),
-                        None => {
-                            let _ = write_ws_error(stream, &cfg, 502, b"bad proxy target");
-                            return Ok(false);
-                        }
-                    }
-                }
-            };
-
-            // Direct ProxyPass and server/Location [P] routes stay entirely in
-            // URL space. Only an upgrade with no URL route may enter the
-            // filesystem phase to discover a Directory/access-file [P] rule.
-            let (_root, fs_path, mut scope, rewritten_target, filesystem_route) =
-                if let Some(target) = direct_target {
-                    (url_root, url_fs_hint, url_scope, Some(target), false)
-                } else {
-                    let Some((root, rel, _script_alias)) = map_path(&cfg, vhost, &norm) else {
-                        let _ = write_ws_error(stream, &cfg, 404, b"no mapping");
+            let host = host_header(&req).unwrap_or("").to_string();
+            match probe_prepared_handler(cfg, &mut req, peer, local_ip, local_port, tls) {
+                PreparedRouteDecision::Prepared {
+                    handler,
+                    remote_user: _,
+                } if handler.is_direct_websocket_proxy() => {
+                    let Some(prepared) =
+                        handler.into_websocket_proxy(peer, local_ip, local_port, tls, &host)
+                    else {
+                        let _ =
+                            write_ws_error(stream, cfg, 500, b"WebSocket route projection failed");
                         return Ok(false);
                     };
-                    let fs_path = root.join(&rel);
-                    let (mut scope, config_conditionals, htaccess_conditionals) =
-                        match evaluate_scope_for_path(
-                            &cfg,
-                            vhost,
-                            &fs_path,
-                            &url_path,
+                    let PreparedWebSocket {
+                        authorization,
+                        target,
+                        query_override,
+                    } = prepared;
+                    if let Some(query) = query_override {
+                        req.query = query;
+                    }
+                    if let Some((tls_stream, handle)) = stream.take_tls_stream() {
+                        // Request-worker admission protects parsing and policy.
+                        // The independently bounded WebSocket lease protects the
+                        // long-lived tunnel, so release the scarce worker first.
+                        drop(request_worker.take());
+                        let _ = handle.block_on(proxy::websocket_authorized_async_with_connection(
+                            cfg,
                             &req,
-                            peer.ip(),
-                            &root,
-                        ) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                eprintln!("httpd-rs: .htaccess error: {error}");
-                                let _ = write_ws_error(stream, &cfg, 500, b"access-file error");
-                                return Ok(false);
-                            }
-                        };
-                    apply_scope_conditionals(
-                        &cfg,
-                        vhost,
-                        &mut scope,
-                        &config_conditionals,
-                        &htaccess_conditionals,
-                        &fs_path,
-                        &url_path,
-                        &req,
-                        peer.ip(),
-                    );
-                    scope.rewrite_policy.rewrite_rules.retain(|rule| {
-                        httpd_rs_verified::filesystem_rewrite_rule_admit(rule.filesystem_context)
-                    });
-                    let rewrite_ctx = crate::rewrite::Context {
-                        url_path: &url_path,
-                        fs_path: &fs_path,
-                        docroot: &root,
-                        server_root: &cfg.server_root,
-                        query: &req.query,
-                        peer: peer.ip(),
-                        port: local_port,
-                        https: tls,
-                        server_name: &server_name_for_public(&cfg, &req, &local_ip, local_port),
-                    };
-                    let target = match crate::rewrite::process(&scope, &req, &rewrite_ctx) {
-                        crate::rewrite::Outcome::None => None,
-                        crate::rewrite::Outcome::Forbidden => {
-                            let _ = write_ws_error(stream, &cfg, 403, b"forbidden");
-                            return Ok(false);
-                        }
-                        crate::rewrite::Outcome::Gone => {
-                            let _ = write_ws_error(stream, &cfg, 410, b"gone");
-                            return Ok(false);
-                        }
-                        crate::rewrite::Outcome::Error(error) => {
-                            eprintln!("httpd-rs: websocket filesystem rewrite error: {error}");
-                            let _ = write_ws_error(stream, &cfg, 500, b"rewrite error");
-                            return Ok(false);
-                        }
-                        crate::rewrite::Outcome::Redirect { .. }
-                        | crate::rewrite::Outcome::Internal { .. } => {
-                            let _ =
-                                write_ws_error(stream, &cfg, 403, b"upgrade rewrite unsupported");
-                            return Ok(false);
-                        }
-                        crate::rewrite::Outcome::Proxy { url, effects } => {
-                            apply_rewrite_effects(&mut scope, &effects);
-                            match proxy::target_from_url(&cfg, &scope, &url, &req) {
-                                Some(target) => Some(target),
-                                None => {
-                                    let _ = write_ws_error(stream, &cfg, 502, b"bad proxy target");
-                                    return Ok(false);
-                                }
-                            }
-                        }
-                    };
-                    (root, fs_path, scope, target, true)
-                };
-
-            let ws_target = rewritten_target
-                .or_else(|| proxy::match_target_req(&cfg, &scope, &url_path, Some(&req)));
-            if let Some(target) = ws_target {
-                let mut proxy_urls = vec![target.proxy_url.as_str()];
-                if let Some(logical) = target.logical_url.as_deref() {
-                    proxy_urls.push(logical);
-                }
-                cfg.apply_proxy_access_urls(
-                    vhost,
-                    &mut scope,
-                    &proxy_urls,
-                    &req,
-                    peer.ip(),
-                    &url_path,
-                );
-                if let Some(mut resp) = helper_method_not_allowed(
-                    &cfg,
-                    vhost,
-                    &scope,
-                    &req,
-                    &url_path,
-                    local_port,
-                    &server_name_for_public(&cfg, &req, &local_ip, local_port),
-                    peer.ip(),
-                    &local_ip,
-                ) {
-                    let _ = write_ws_response(stream, &cfg, &mut resp);
-                    return Ok(false);
-                }
-                let mut resource = access::ResourceKey::request(
-                    vhost,
-                    &req,
-                    &CanonicalTarget::from_url_path(&url_path)
-                        .expect("websocket route path was canonicalized")
-                        .url_path,
-                    filesystem_route.then_some(fs_path.as_path()),
-                    Some(target.proxy_url.as_str()),
-                );
-                let _grant = match helper_access_response(
-                    &cfg,
-                    vhost,
-                    &scope,
-                    &req,
-                    &url_path,
-                    &fs_path,
-                    local_port,
-                    &server_name_for_public(&cfg, &req, &local_ip, local_port),
-                    peer.ip(),
-                    &local_ip,
-                    &mut resource,
-                ) {
-                    Ok(grant) => grant,
-                    Err(mut resp) => {
-                        let _ = write_ws_response(stream, &cfg, &mut resp);
-                        return Ok(false);
-                    }
-                };
-                let authorization = access::AuthorizedPlan::direct(&cfg, scope, _grant, resource)
-                    .expect("WebSocket route retained one authorized identity");
-                if let Some((tls, handle)) = stream.take_tls_stream() {
-                    // The TLS stream has been consumed by the tunnel; there is
-                    // no safe way to inject a response here.
-                    // Request-worker admission protects parsing, policy, and
-                    // the upgrade decision.  The independently bounded
-                    // WebSocket lease protects the long-lived tunnel, so do
-                    // not pin a scarce request worker for the tunnel lifetime.
-                    drop(request_worker.take());
-                    let _ = handle.block_on(proxy::websocket_authorized_async_with_connection(
-                        &cfg,
-                        &req,
-                        &target,
-                        &authorization,
-                        tls,
-                        peer,
-                        true,
-                        host,
-                        &buf,
-                        general_connection.take(),
-                        generation_retired.clone(),
-                    ));
-                    return Ok(false);
-                }
-                if let Some(client) = stream.try_clone_tcp() {
-                    client.set_nonblocking(true)?;
-                    drop(request_worker.take());
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_io()
-                        .enable_time()
-                        .build()?;
-                    let cfg_ref = cfg;
-                    let req_ref = &req;
-                    let target_ref = &target;
-                    let authorization_ref = &authorization;
-                    let buf_ref = &buf;
-                    let result = rt.block_on(async move {
-                        let tcp = tokio::net::TcpStream::from_std(client)?;
-                        proxy::websocket_authorized_async_with_connection(
-                            cfg_ref,
-                            req_ref,
-                            target_ref,
-                            authorization_ref,
-                            tcp,
+                            &target,
+                            &authorization,
+                            tls_stream,
                             peer,
-                            false,
-                            host,
-                            buf_ref,
+                            true,
+                            &host,
+                            buf,
                             general_connection.take(),
                             generation_retired.clone(),
-                        )
-                        .await
-                    });
-                    if let Err(error) = result {
-                        let status = if error.kind() == io::ErrorKind::WouldBlock {
-                            503
-                        } else {
-                            502
-                        };
-                        let _ = write_ws_error(stream, &cfg, status, b"WebSocket upstream failed");
+                        ));
+                        return Ok(false);
                     }
+                    if let Some(client) = stream.try_clone_tcp() {
+                        client.set_nonblocking(true)?;
+                        drop(request_worker.take());
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_io()
+                            .enable_time()
+                            .build()?;
+                        let result = rt.block_on(async {
+                            let tcp = tokio::net::TcpStream::from_std(client)?;
+                            proxy::websocket_authorized_async_with_connection(
+                                cfg,
+                                &req,
+                                &target,
+                                &authorization,
+                                tcp,
+                                peer,
+                                false,
+                                &host,
+                                buf,
+                                general_connection.take(),
+                                generation_retired.clone(),
+                            )
+                            .await
+                        });
+                        if let Err(error) = result {
+                            let status = if error.kind() == io::ErrorKind::WouldBlock {
+                                503
+                            } else {
+                                502
+                            };
+                            let _ =
+                                write_ws_error(stream, cfg, status, b"WebSocket upstream failed");
+                        }
+                        return Ok(false);
+                    }
+                    let _ =
+                        write_ws_error(stream, cfg, 501, b"WebSocket transport is not supported");
                     return Ok(false);
                 }
-                let _ = write_ws_error(stream, &cfg, 501, b"WebSocket transport is not supported");
-                return Ok(false);
+                PreparedRouteDecision::Prepared {
+                    handler,
+                    remote_user,
+                } => {
+                    let response =
+                        execute_prepared_handler(cfg, &mut req, peer, local_port, tls, handler);
+                    routed_response = Some((response, remote_user));
+                }
+                PreparedRouteDecision::Respond(response, remote_user) => {
+                    routed_response = Some((response, remote_user));
+                }
             }
         }
 
-        let (mut resp, remote_user) =
-            dispatch_with_scheme_and_identity(&cfg, &req, peer, &local_ip, local_port, tls);
+        let (mut resp, remote_user) = routed_response.unwrap_or_else(|| {
+            dispatch_with_scheme_and_identity(cfg, &req, peer, local_ip, local_port, tls)
+        });
         if !crate::http::response_headers_admitted(&resp) {
             resp = Response::policy_error();
         }
@@ -4225,6 +3972,16 @@ pub(crate) enum PreparedHandler {
     },
 }
 
+/// The move-only subset of an ordinary prepared proxy plan that a WebSocket
+/// upgrade is allowed to consume.  It can be constructed only by projecting
+/// the direct `FinalizeDispatch -> Proxy` shape below; upgrade handling never
+/// performs routing, rewriting, mapping, or authorization itself.
+struct PreparedWebSocket {
+    authorization: access::AuthorizedPlan,
+    target: proxy::Target,
+    query_override: Option<Vec<u8>>,
+}
+
 #[derive(Default)]
 struct DynamicOutcomeRequirements {
     internal_projection: u64,
@@ -4375,6 +4132,80 @@ impl DynamicOutcomeToken {
 }
 
 impl PreparedHandler {
+    fn is_direct_websocket_proxy(&self) -> bool {
+        matches!(
+            self,
+            PreparedHandler::FinalizeDispatch { handler, .. }
+                if matches!(handler.as_ref(), PreparedHandler::Proxy { .. })
+        )
+    }
+
+    fn into_websocket_proxy(
+        self,
+        expected_peer: SocketAddr,
+        expected_local_ip: &str,
+        expected_local_port: u16,
+        expected_https: bool,
+        expected_host: &str,
+    ) -> Option<PreparedWebSocket> {
+        let PreparedHandler::FinalizeDispatch {
+            handler,
+            vhost_index: outer_vhost_index,
+            host,
+            peer: outer_peer,
+            local_port: outer_local_port,
+            https: outer_https,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let PreparedHandler::Proxy {
+            vhost_index: inner_vhost_index,
+            authorization,
+            target,
+            peer: inner_peer,
+            local_port: inner_local_port,
+            https: inner_https,
+            local_ip,
+            url_path,
+            query_override,
+            ..
+        } = *handler
+        else {
+            // ErrorDocument and internal-request finalizers are response
+            // transformations, not permission to turn the outer connection
+            // into the nested handler's tunnel.
+            return None;
+        };
+        let connection_identity_matches = outer_vhost_index == inner_vhost_index
+            && outer_peer == expected_peer
+            && inner_peer == expected_peer
+            && outer_local_port == expected_local_port
+            && inner_local_port == expected_local_port
+            && outer_https == expected_https
+            && inner_https == expected_https
+            && local_ip == expected_local_ip
+            && host == expected_host;
+        let selected_path_matches = authorization.identity().selected_url_path() == url_path;
+        let selected_backend_matches =
+            authorization.resource().proxy_url.as_deref() == Some(target.proxy_url.as_str());
+        if !httpd_rs_verified::websocket_plan_projection_admit(
+            true,
+            true,
+            connection_identity_matches,
+            selected_path_matches,
+            selected_backend_matches,
+        ) {
+            return None;
+        }
+        Some(PreparedWebSocket {
+            authorization,
+            target,
+            query_override,
+        })
+    }
+
     fn collect_outcome_requirements(&self, out: &mut DynamicOutcomeRequirements) {
         match self {
             PreparedHandler::FinalizeDispatch { handler, .. } => {
@@ -9547,6 +9378,22 @@ pub(crate) struct MappingProvenance {
     pub mapping_slot: u64,
     pub mapping_kind: httpd_rs_verified::RequestMappingWinnerKind,
     pub mapping_scan: httpd_rs_verified::RequestMappingScanState,
+    pub mapping_refinement: httpd_rs_verified::RequestMappingRefinement,
+}
+
+impl MappingProvenance {
+    /// Retargeting may change the request-specific refinement (subject and
+    /// output lengths) while retaining the same configured mapping winner.
+    /// Compare only the immutable selection identity at that boundary; the
+    /// replacement plan carries the freshly computed refinement certificate.
+    pub(crate) fn same_selection_as(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.vhost_slot == other.vhost_slot
+            && self.route_slot == other.route_slot
+            && self.mapping_slot == other.mapping_slot
+            && self.mapping_kind == other.mapping_kind
+            && self.mapping_scan == other.mapping_scan
+    }
 }
 
 #[derive(Debug)]
@@ -9574,7 +9421,7 @@ pub(crate) fn map_path_with_provenance(
     vhost: Option<&VHost>,
     norm: &[u8],
 ) -> Option<MappedPath> {
-    let url = String::from_utf8_lossy(norm);
+    let url = std::str::from_utf8(norm).ok()?;
     let vhost_slot = match vhost {
         Some(vhost) => u64::try_from(cfg.vhost_position(vhost)?)
             .ok()?
@@ -9606,7 +9453,9 @@ pub(crate) fn map_path_with_provenance(
     // specific alias that overlaps an earlier one never matches.
     for a in &base_scope.mapping_policy.aliases {
         if a.regex.is_none() {
-            if let Some(rest) = alias_remainder(&a.virtual_path, &url) {
+            if let Some((relative_start, prefix_refinement)) =
+                httpd_rs_verified::alias_prefix_remainder_refined(a.virtual_path.as_bytes(), norm)
+            {
                 mapping_scan = httpd_rs_verified::request_mapping_scan_step(mapping_scan, true)?;
                 let mapping_slot = mapping_scan.winner.checked_add(1)?;
                 let provenance = MappingProvenance {
@@ -9616,8 +9465,11 @@ pub(crate) fn map_path_with_provenance(
                     mapping_slot,
                     mapping_kind: httpd_rs_verified::RequestMappingWinnerKind::PrefixAlias,
                     mapping_scan,
+                    mapping_refinement: httpd_rs_verified::prefix_mapping_refinement(
+                        prefix_refinement,
+                    ),
                 };
-                let rest_rel = PathBuf::from(rest.trim_start_matches('/'));
+                let rest_rel = PathBuf::from(OsStr::from_bytes(&norm[relative_start..]));
                 // A prefix Alias/ScriptAlias may name a single regular file.
                 // Using the file itself as the root and an empty `rel` hid the
                 // target basename from handler/MIME selection and skipped the
@@ -9664,6 +9516,9 @@ pub(crate) fn map_path_with_provenance(
         };
         mapping_scan = httpd_rs_verified::request_mapping_scan_step(mapping_scan, true)?;
         let mapping_slot = mapping_scan.winner.checked_add(1)?;
+        let expansion = crate::util::expand_regex_capture_bytes(template, url.as_bytes(), &caps)?;
+        let mapping_refinement = httpd_rs_verified::regex_mapping_refinement(url.len(), &expansion);
+        let target_bytes = expansion.into_bytes();
         let provenance = MappingProvenance {
             source: cfg.route_program.source_kind(),
             vhost_slot,
@@ -9671,9 +9526,9 @@ pub(crate) fn map_path_with_provenance(
             mapping_slot,
             mapping_kind: httpd_rs_verified::RequestMappingWinnerKind::RegexAlias,
             mapping_scan,
+            mapping_refinement,
         };
-        let expanded = crate::util::expand_regex_captures(template, &caps)?;
-        let target = PathBuf::from(&expanded);
+        let target = PathBuf::from(OsStr::from_bytes(&target_bytes));
         let target = if target.is_absolute() {
             target
         } else {
@@ -9734,6 +9589,7 @@ pub(crate) fn map_path_with_provenance(
         mapping_slot: 0,
         mapping_kind: httpd_rs_verified::RequestMappingWinnerKind::DocumentRoot,
         mapping_scan,
+        mapping_refinement: httpd_rs_verified::document_root_mapping_refinement(norm.len()),
     };
     Some(MappedPath {
         root,
@@ -9759,30 +9615,11 @@ fn clean_alias_path(p: &Path) -> PathBuf {
     out
 }
 
+#[cfg(test)]
 fn alias_remainder(alias: &str, url: &str) -> Option<String> {
-    if alias.ends_with('/') {
-        if url.starts_with(alias) {
-            return Some(url[alias.len()..].to_string());
-        }
-        // Apache also matches the alias directory without the trailing slash
-        // so it can issue a redirect.
-        let trimmed = alias.trim_end_matches('/');
-        if url == trimmed {
-            return Some(String::new());
-        }
-        return None;
-    }
-    if url == alias {
-        Some(String::new())
-    } else if let Some(rest) = url.strip_prefix(alias) {
-        if rest.starts_with('/') {
-            Some(rest.to_string())
-        } else {
-            None
-        }
-    } else {
-        None
-    }
+    let (_, certificate) =
+        httpd_rs_verified::alias_prefix_remainder_refined(alias.as_bytes(), url.as_bytes())?;
+    Some(url[certificate.remainder_start()..].to_string())
 }
 
 fn match_redirect<'a>(
@@ -9800,7 +9637,8 @@ fn match_redirect<'a>(
             let Some(caps) = regex.captures(url.as_bytes()) else {
                 continue;
             };
-            let Some(location) = crate::util::expand_regex_captures(&r.to, &caps) else {
+            let Some(location) = crate::util::expand_regex_captures(&r.to, url.as_bytes(), &caps)
+            else {
                 if let Some(req) = req {
                     let _ = req.charge_policy_expansion(u64::MAX);
                 }
@@ -10521,6 +10359,8 @@ mod tests {
              Alias /foo/ \"/srv/a/\"\n\
              Alias /foo/bar/ \"/srv/b/\"\n\
              AliasMatch \"^/pub/(.*)$\" \"/srv/private/$1\"\n\
+             AliasMatch \"^/nested/([^/]+)/(.+)$\" \"/srv/nested/$2\"\n\
+             RedirectMatch 302 \"^/jump/([^/]+)/(.+)$\" \"/to/$2\"\n\
              RedirectMatch 404 \"^/secret/(.*)$\"\n",
         )
         .unwrap();
@@ -10538,6 +10378,15 @@ mod tests {
         let (red, location) = match_redirect(&cfg.global, "/secret/file", None).unwrap();
         assert_eq!(red.status, 404);
         assert!(location.is_empty());
+        // Captured request bytes are output data, not a second replacement
+        // program. `$1` introduced by `$2` must remain literal in both the
+        // filesystem mapper and RedirectMatch.
+        let (root, rel, _) = map_path(&cfg, None, b"/nested/safe/$1").unwrap();
+        assert_eq!(root, PathBuf::from("/srv/nested"));
+        assert_eq!(rel, PathBuf::from("$1"));
+        let (red, location) = match_redirect(&cfg.global, "/jump/safe/$1", None).unwrap();
+        assert_eq!(red.status, 302);
+        assert_eq!(location, "/to/$1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10946,6 +10795,45 @@ mod tests {
             )
             .is_none());
         }
+    }
+
+    #[test]
+    fn websocket_projection_consumes_one_ordinary_proxy_plan() {
+        let dir = cov_dir("websocket-plan-projection");
+        let cfg = cov_config(&dir, "ProxyPass /ws http://127.0.0.1:9/ws\n");
+        let prepare = || {
+            let mut req = cov_req("GET", "/ws");
+            req.headers.insert("host", b"localhost".to_vec());
+            let handler =
+                match probe_prepared_handler(&cfg, &mut req, cov_peer(), "127.0.0.1", 80, false) {
+                    PreparedRouteDecision::Prepared { handler, .. } => handler,
+                    PreparedRouteDecision::Respond(response, _) => {
+                        panic!("expected prepared proxy handler, got {}", response.status)
+                    }
+                };
+            (req, handler)
+        };
+
+        let (_, mismatched) = prepare();
+        assert!(mismatched.is_direct_websocket_proxy());
+        assert!(mismatched
+            .into_websocket_proxy(cov_peer(), "127.0.0.1", 443, false, "localhost")
+            .is_none());
+
+        let (_, handler) = prepare();
+        let projected = handler
+            .into_websocket_proxy(cov_peer(), "127.0.0.1", 80, false, "localhost")
+            .expect("ordinary proxy plan should project into one tunnel plan");
+        assert_eq!(
+            projected.authorization.identity().selected_url_path(),
+            "/ws"
+        );
+        assert_eq!(
+            projected.authorization.resource().proxy_url.as_deref(),
+            Some(projected.target.proxy_url.as_str())
+        );
+        assert!(projected.query_override.is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -12491,10 +12379,10 @@ mod tests {
         )
         .is_ok());
 
-        for path in ["/%zz", "*"] {
+        for (path, status) in [("/%zz", 404), ("*", 400)] {
             let (text, result) = cov_run_conn(&cfg, &cov_ws_request(path), 80);
             result.unwrap();
-            assert_eq!(cov_status(&text), 400, "{path}: {text}");
+            assert_eq!(cov_status(&text), status, "{path}: {text}");
         }
         let malformed_negotiation = cov_ws_request("/file.txt")
             .replace("\r\n\r\n", "\r\nSec-WebSocket-Protocol: chat, chat\r\n\r\n");
@@ -12586,8 +12474,11 @@ mod tests {
             ("/wsforbid", 403),
             ("/wsgone", 410),
             ("/wsloop", 500),
-            ("/wsredirect", 403),
-            ("/wsinternal", 403),
+            // Non-proxy terminal outcomes use the same response semantics as
+            // ordinary dispatch; an Upgrade offer alone does not turn them
+            // into a tunnel or a protocol-specific rejection.
+            ("/wsredirect", 302),
+            ("/wsinternal", 200),
             ("/wsproxy", 501),
             ("/wsproxy/", 501),
             ("/wsbadproxy", 502),

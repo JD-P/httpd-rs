@@ -57,54 +57,54 @@ COMPONENT_RANGES = (
     (6015, 6421, "Generic resource-budget admission"),
     (6422, 6501, "Cancellation boundaries"),
     (6502, 6731, "Hierarchical resource accounting"),
-    (6732, 6991, "Worker and output ownership"),
-    (6992, 7141, "Request body phase machine"),
-    (7142, 7541, "Dynamic outcome lifecycle"),
-    (7542, 8141, "Internal requests, redirects and recovery"),
-    (8142, 8241, "Body, retry and expression-file admission"),
-    (8242, 8631, "Rewrite rule transitions"),
-    (8632, 9381, "Rewrite program machine"),
-    (9382, 9483, "Access-file selection"),
-    (9484, 9581, "Policy-bit meet"),
-    (9582, 9691, "Options, handler and authorization configuration"),
-    (9692, 9791, "Authentication identity and cache"),
-    (9792, 9871, "Authorization providers and override categories"),
-    (9872, 10031, ".htaccess admission"),
-    (10032, 10691, "Cache-key and lookup identity"),
-    (10692, 10853, "Header and token syntax"),
-    (10854, 11241, "HTTP/1 framing and byte ranges"),
-    (11242, 11951, "Proxy request serialization"),
-    (11952, 12491, "Header and range parsing"),
-    (12492, 13103, "CGI and mapping bounds"),
-    (13104, 13401, "Compression resource policy"),
-    (13402, 13431, "Client quota identity"),
-    (13432, 13511, "Service and process identity"),
-    (13512, 13656, "CGI/backend response admission"),
-    (13657, 13941, "CGI environment and regex admission"),
-    (13942, 14187, "Cache lookup and expression authorization"),
-    (14188, 14392, "Proxy identity and authorization algebra"),
-    (14393, 14645, "Authorization evaluator"),
-    (14646, 15172, "Configuration phase ordering"),
-    (15173, 16285, "Whole request-policy state machine"),
-    (16286, 16552, "Policy compilation fold"),
-    (16553, 17182, "Configuration merge helpers"),
-    (17183, 17511, "RemoteIP and virtual-host identity"),
-    (17512, 17736, "Nginx route-index refinement"),
-    (17737, 17817, "Dependency and TLS call boundaries"),
-    (17818, 18759, "Configuration front-end refinement"),
-    (18760, 18947, "Container-field merge"),
-    (18948, 21902, "HTTP/2 admission and lifecycle"),
-    (21903, 22155, "Access/cache prefilters and mapping order"),
-    (22156, 23656, "fnmatch semantics"),
-    (23657, 23855, "Handler and CGI capability admission"),
-    (23856, 23990, "Authentication-file and FastCGI path immutability"),
-    (23991, 24455, "Nginx lexer and parser refinement"),
-    (24456, 24766, "Nginx route-index refinement"),
-    (24767, 24906, "Nginx lowering closure"),
-    (24907, 25056, "Nginx transformation language"),
-    (25057, 25256, "Source-neutral scope merge"),
-    (25257, 25448, "Common-IR request refinement"),
-    (25449, 25819, "Hierarchical lease transactions"),
+    (6732, 7055, "Worker and output ownership"),
+    (7056, 7205, "Request body phase machine"),
+    (7206, 7605, "Dynamic outcome lifecycle"),
+    (7606, 8205, "Internal requests, redirects and recovery"),
+    (8206, 8517, "Body, retry and expression-file admission"),
+    (8518, 8907, "Rewrite rule transitions"),
+    (8908, 9657, "Rewrite program machine"),
+    (9658, 9759, "Access-file selection"),
+    (9760, 9857, "Policy-bit meet"),
+    (9858, 9967, "Options, handler and authorization configuration"),
+    (9968, 10067, "Authentication identity and cache"),
+    (10068, 10147, "Authorization providers and override categories"),
+    (10148, 10307, ".htaccess admission"),
+    (10308, 10967, "Cache-key and lookup identity"),
+    (10968, 11129, "Header and token syntax"),
+    (11130, 11517, "HTTP/1 framing and byte ranges"),
+    (11518, 12227, "Proxy request serialization"),
+    (12228, 12767, "Header and range parsing"),
+    (12768, 13379, "CGI and mapping bounds"),
+    (13380, 13677, "Compression resource policy"),
+    (13678, 13707, "Client quota identity"),
+    (13708, 13787, "Service and process identity"),
+    (13788, 13932, "CGI/backend response admission"),
+    (13933, 14217, "CGI environment and regex admission"),
+    (14218, 14463, "Cache lookup and expression authorization"),
+    (14464, 14668, "Proxy identity and authorization algebra"),
+    (14669, 14921, "Authorization evaluator"),
+    (14922, 15448, "Configuration phase ordering"),
+    (15449, 16561, "Whole request-policy state machine"),
+    (16562, 16828, "Policy compilation fold"),
+    (16829, 17458, "Configuration merge helpers"),
+    (17459, 17787, "RemoteIP and virtual-host identity"),
+    (17788, 18012, "Nginx route-index refinement"),
+    (18013, 18093, "Dependency and TLS call boundaries"),
+    (18094, 19035, "Configuration front-end refinement"),
+    (19036, 19223, "Container-field merge"),
+    (19224, 22178, "HTTP/2 admission and lifecycle"),
+    (22179, 22431, "Access/cache prefilters and mapping order"),
+    (22432, 23932, "fnmatch semantics"),
+    (23933, 24131, "Handler and CGI capability admission"),
+    (24132, 24266, "Authentication-file and FastCGI path immutability"),
+    (24267, 24731, "Nginx lexer and parser refinement"),
+    (24732, 25042, "Nginx route-index refinement"),
+    (25043, 25182, "Nginx lowering closure"),
+    (25183, 25332, "Nginx transformation language"),
+    (25333, 25532, "Source-neutral scope merge"),
+    (25533, 25724, "Common-IR request refinement"),
+    (25725, 26095, "Hierarchical lease transactions"),
 )
 
 
@@ -174,6 +174,8 @@ COMPONENT_OVERRIDES = {
     "cache_composition_published_implies_every_admission_gate": "Cache end-to-end composition",
     "completed_outbound_http_wire_has_only_admitted_fields": "Outbound HTTP request serialization",
     "completed_fastcgi_request_has_one_ordered_terminal_sequence": "FastCGI request serialization",
+    "admitted_websocket_plan_is_one_ordinary_proxy_plan": "WebSocket ordinary-plan projection",
+    "equal_length_non_prefix_are_unequal": "Concrete mapping and capture refinement",
 }
 
 
@@ -344,6 +346,7 @@ SEQUENCE_ALGEBRA_PROOFS = {
     "lemma_no_byte_range_to_seq",
     "lemma_split_root_ok",
     "bytes_contains_subrange",
+    "equal_length_non_prefix_are_unequal",
 }
 
 STATE_MACHINE_COMPONENTS = {
@@ -390,6 +393,7 @@ FINITE_CASE_COMPONENTS = {
     "Common-IR request refinement",
     "Authorization leaf refinement",
     "Backend response and wire refinement",
+    "WebSocket ordinary-plan projection",
 }
 
 REFINED_INDUCTION_PROOFS = {
@@ -435,6 +439,14 @@ ACRONYMS = {
 
 
 PROPERTY_OVERRIDES = {
+    "admitted_websocket_plan_is_one_ordinary_proxy_plan": (
+        "An admitted WebSocket projection is exactly one ordinary direct prepared proxy plan "
+        "with matching connection, selected-path, and backend identities."
+    ),
+    "equal_length_non_prefix_are_unequal": (
+        "Two equal-length byte sequences for which the second is not a prefix of the first "
+        "cannot be equal."
+    ),
     "cache_transaction_step_preserves_invariant": (
         "Every admitted cache lookup, reauthorization, hit/miss, store, publication, reload, "
         "invalidation, abandonment, and completion transition preserves the transaction invariant."

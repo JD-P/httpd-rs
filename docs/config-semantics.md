@@ -1616,7 +1616,10 @@ Canonical -> Vhost -> Mapping -> Root -> Target -> AccessWalk -> PathRefined -> 
 
 The mapping transition records the exact source kind, configuration
 generation, vhost slot, nginx route declaration and first winning
-Alias/ScriptAlias slot. The root, resolved target and ancestor walk are then
+Alias/ScriptAlias slot. It must also carry a `RequestMappingRefinement`:
+prefix aliases prove the exact component-boundary suffix, regex aliases prove
+the exact bounded single-pass capture expansion, and DocumentRoot carries its
+closed mapping kind. The root, resolved target and ancestor walk are then
 bound without permitting a phase to be skipped or repeated. Before the plan
 can seal, `RequestPathRefinement` consumes byte-exact `Path::components`
 projections and proves the ordinary target is exactly `root + relative` (or,
@@ -1628,9 +1631,11 @@ Authorization, cache, rewrite and terminal dispatch all require the same
 `Complete` certificate for the current generation. A DirectoryIndex or
 same-directory rewrite can only increment the target revision after producing
 fresh path evidence while retaining the mapping winner, root and access-walk
-identity; otherwise it constructs a fresh plan. Rust `Path::components`, live
-kernel filesystem resolution and regex capture expansion remain explicit
-library/refinement boundaries rather than being mislabeled as Verus theorems.
+identity; otherwise it constructs a fresh plan. Rust `Path::components`, the
+third-party matcher producing capture spans, and live kernel filesystem
+resolution remain explicit library/refinement boundaries rather than being
+mislabeled as Verus theorems; projection and expansion of reported capture
+spans are now executable Verus refinements.
 
 ### I60 — Explicit-target access-layer binding
 
@@ -2043,7 +2048,7 @@ performs the interleaving.  Production dispatch, cache and websocket paths
 call this evaluator, so configuration/access-file ordering equivalence is by
 construction: there is no second production interleaver.
 
-`crates/verified` now reports **1265 verified functions, 0 errors**. The following pieces are Verus-checked; items marked model-only await a runtime projection/refinement:
+`crates/verified` now reports **1300 verified functions, 0 errors**. The following pieces are Verus-checked; items marked model-only await a runtime projection/refinement:
 
 - `CacheTransactionState` closes lookup, current-generation reauthorization,
   hit/miss, store, publication, reload retirement and targeted invalidation.
@@ -2077,6 +2082,15 @@ construction: there is no second production interleaver.
   require `Complete` for the exact configuration generation, and the retarget
   transition requires fresh concrete component-path evidence while proving
   DirectoryIndex/rewrite reuse cannot change the mapping or walk identity.
+- Prefix Alias matching and regex capture expansion are executable
+  refinements. The prefix matcher proves exact byte/component boundaries and
+  suffix offset; each capture is projected as an exact in-bounds slice of the
+  matcher-owned subject; and the bounded single-pass `$0`–`$9` expander proves
+  it cannot recursively reinterpret capture text as replacement syntax.
+- WebSocket upgrades consume the ordinary prepared-handler result. Only an
+  exact direct proxy dispatch with matching connection, selected-path and
+  backend identities can pass `websocket_plan_projection_admit`; redirects,
+  errors, rewrites and non-proxy handlers keep ordinary response semantics.
 - The nginx loader now consumes a whole-source verified lexer and advances an
   exact token-to-AST accounting machine. Include expansion removes only
   accounted include nodes; every remaining document/ordinal node is claimed
@@ -2784,7 +2798,7 @@ python3 tests/verification_status.py
 python3 tests/verification_status.py --run-verus
 ```
 
-The current ledger (2026-11-28) is:
+The current ledger (2026-12-09) is:
 
 - weighted obligations: **74.0 / 100.0 (74.0%)** if partial obligations receive
   half credit;
@@ -2795,7 +2809,7 @@ The current ledger (2026-11-28) is:
   inode-bound, **3/11** backend-target-bound, **3/11** policy-key-bound;
 - unexplained adversarial replay failures: **0** (the CVE replay corpus is
   not yet systematic; the separate finding-replay suite covers F23–P18);
-- Verus: **1265 functions, 0 errors**, with no `assume` or `external_body`
+- Verus: **1300 functions, 0 errors**, with no `assume` or `external_body`
   proof escapes.
 
 The gate fails when proof debt exceeds its budget, the weighted score drops

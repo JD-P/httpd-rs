@@ -664,6 +664,7 @@ impl RequestPlan {
             provenance.mapping_slot,
             provenance.mapping_kind,
             provenance.mapping_scan,
+            provenance.mapping_refinement,
             true,
             true,
         )?;
@@ -793,7 +794,7 @@ impl RequestPlan {
         if mapped.root != self.root
             || mapped.rel != rel
             || mapped.script_alias != self.script_alias
-            || mapped.provenance != self.provenance
+            || !mapped.provenance.same_selection_as(&self.provenance)
         {
             return None;
         }
@@ -817,7 +818,7 @@ impl RequestPlan {
             self.construction,
             Self::path_refinement_evidence(&self.root, &rel, &fs_path, &self.layers, false)?,
             true,
-            mapped.provenance == self.provenance,
+            mapped.provenance.same_selection_as(&self.provenance),
             mapped.root == self.root,
             true,
             identities_match,
@@ -877,7 +878,7 @@ impl RequestPlan {
         let script_alias = mapped.script_alias;
         if root != self.root
             || script_alias != self.script_alias
-            || mapped.provenance != self.provenance
+            || !mapped.provenance.same_selection_as(&self.provenance)
         {
             return None;
         }
@@ -906,7 +907,7 @@ impl RequestPlan {
             self.construction,
             Self::path_refinement_evidence(&root, &rel, &fs_path, &self.layers, false)?,
             true,
-            mapped.provenance == self.provenance,
+            mapped.provenance.same_selection_as(&self.provenance),
             root == self.root,
             source_walk_dir == target_walk_dir,
             identities_match,
