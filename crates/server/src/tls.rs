@@ -769,7 +769,7 @@ fn certbot_first_issuance_error(
         format!(" --cert-name {lineage}")
     };
     format!(
-        "{error}\n{} is a missing Certbot live-lineage file. For first issuance, obtain it before enabling this TLS configuration:\n  sudo certbot certonly --standalone{cert_name} -d {domain}\nThen run `sudo httpd-rsctl configtest` again.",
+        "{error}\n{} is a missing Certbot live-lineage file. For first issuance, obtain it before enabling this TLS configuration:\n  sudo certbot certonly --standalone{cert_name} -d {domain}\nThen run `sudo httpd-rsctl configtest` again. After httpd-rs is running, prevent future standalone port conflicts with:\n  sudo certbot reconfigure --cert-name {lineage} --apache",
         path.display()
     )
 }
@@ -2183,6 +2183,7 @@ mod tests {
         );
         assert!(error.contains("sudo certbot certonly --standalone -d new.example"));
         assert!(error.contains("sudo httpd-rsctl configtest"));
+        assert!(error.contains("sudo certbot reconfigure --cert-name new.example --apache"));
     }
 
     #[test]
@@ -2200,6 +2201,7 @@ mod tests {
         assert!(error.contains(
             "sudo certbot certonly --standalone --cert-name site-lineage -d www.example.test"
         ));
+        assert!(error.contains("sudo certbot reconfigure --cert-name site-lineage --apache"));
     }
 
     #[test]

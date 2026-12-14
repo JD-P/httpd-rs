@@ -107,6 +107,26 @@ grep -qx 'systemctl:is-active --quiet httpd-rs.service' "$log"
 grep -qx 'systemctl:reload httpd-rs.service' "$log"
 [ "$(wc -l <"$log")" -eq 2 ]
 
+# Certbot executes directory hooks through the installed symlink name. The
+# hook must resolve its trusted support library from the installed target,
+# rather than looking for it beside the symlink under /etc/letsencrypt.
+installed_root=$work/installed
+install -d "$installed_root/usr/lib/httpd-rs" \
+    "$installed_root/etc/letsencrypt/renewal-hooks/deploy"
+install -m 0755 "$deploy_hook" \
+    "$installed_root/usr/lib/httpd-rs/certbot-deploy-hook"
+install -m 0644 "$repo_root/packaging/httpd-rs-control-common" \
+    "$installed_root/usr/lib/httpd-rs/httpd-rs-control-common"
+ln -s "$installed_root/usr/lib/httpd-rs/certbot-deploy-hook" \
+    "$installed_root/etc/letsencrypt/renewal-hooks/deploy/httpd-rs-reload"
+: >"$log"
+HTTPD_RS_SYSTEMCTL=$work/systemctl \
+    SHIM_TEST_LOG=$log SHIM_TEST_HTTPD_RS_ACTIVE=1 \
+    "$installed_root/etc/letsencrypt/renewal-hooks/deploy/httpd-rs-reload"
+grep -qx 'systemctl:is-active --quiet httpd-rs.service' "$log"
+grep -qx 'systemctl:reload httpd-rs.service' "$log"
+[ "$(wc -l <"$log")" -eq 2 ]
+
 config_root=$work/letsencrypt
 mkdir -p "$config_root/renewal" "$config_root/renewal-hooks/deploy"
 cat >"$config_root/cli.ini" <<'EOF'

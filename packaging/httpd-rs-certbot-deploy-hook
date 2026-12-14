@@ -4,8 +4,10 @@ set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 unset CDPATH ENV BASH_ENV
-case "$0" in
-    /usr/lib/httpd-rs/*)
+httpd_rs_deploy_installed=/usr/lib/httpd-rs/certbot-deploy-hook
+httpd_rs_deploy_invoked=$(readlink -e -- "$0" 2>/dev/null || true)
+case "$httpd_rs_deploy_invoked" in
+    "$httpd_rs_deploy_installed")
         httpd_rs_deploy_common=/usr/lib/httpd-rs/control-common
         if [ -L "$httpd_rs_deploy_common" ] || [ ! -f "$httpd_rs_deploy_common" ] \
             || [ "$(stat -c '%u' -- "$httpd_rs_deploy_common")" != 0 ] \
@@ -15,8 +17,14 @@ case "$0" in
         fi
         ;;
     *)
-    case "$0" in
-        */*) httpd_rs_deploy_script_dir=${0%/*} ;;
+    case "$httpd_rs_deploy_invoked" in
+        */*) httpd_rs_deploy_script_dir=${httpd_rs_deploy_invoked%/*} ;;
+        "")
+            case "$0" in
+                */*) httpd_rs_deploy_script_dir=${0%/*} ;;
+                *) httpd_rs_deploy_script_dir=. ;;
+            esac
+            ;;
         *) httpd_rs_deploy_script_dir=. ;;
     esac
         httpd_rs_deploy_common=$httpd_rs_deploy_script_dir/httpd-rs-control-common

@@ -150,7 +150,13 @@ $ sudo certbot certonly --standalone -d www.example.test
 $ sudo httpd-rsctl configtest
 Syntax OK
 $ sudo systemctl start httpd.service
+$ sudo certbot reconfigure --cert-name www.example.test --apache
 ```
+
+The final command changes future renewals to use the Apache authenticator
+through httpd-rs's control shim. Do not leave the lineage on the standalone
+authenticator: it cannot bind port 80 while httpd-rs is serving traffic unless
+you maintain explicit stop/start hooks and accept renewal downtime.
 
 ## 5. How do I verify future renewals?
 
@@ -165,11 +171,20 @@ $ sudo journalctl -u httpd.service --since today
 
 The renewal test must succeed, and httpd-rs must remain active. After a real
 successful renewal, Certbot reloads httpd-rs so that it begins serving the new
-certificate.
+certificate. `httpd-rs-switch` also requires a known Certbot systemd timer when
+renewal configurations exist. It enables a disabled distro timer; installations
+with deliberately external scheduling must opt out explicitly with
+`--allow-unverified-certbot-scheduler`. Before completing the service change it
+also runs `certbot renew --dry-run` against every lineage and restores the
+previous web server if that test fails. It then runs an ordinary renewal to
+repair any lineage that is already due or expired. An offline, deliberately
+deferred migration can use `--skip-certbot-renewal-test`, but it must run the
+same dry run before relying on automatic renewal.
 
 <!--
 Behavior contract evidence:
 [Certbot package integration](../../tests/certbot_apache_integration.sh)
 [Certbot service control](../../tests/certbot_apache_shim.sh)
+[End-to-end local-CA renewal](../../tests/certbot_renewal_integration.sh)
 [Package workflow](../../.github/workflows/artifacts.yml)
 -->

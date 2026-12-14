@@ -320,8 +320,12 @@ sudo systemctl reload httpd.service
 
 The packaged `httpd-rs-switch` detects existing Certbot lineages, installs a
 conditional deploy hook, and routes Apache-plugin lineages through a dedicated
-control shim without replacing Apache's `apache2ctl`. It records the shim in
-Certbot's global configuration, so ordinary Apache-plugin commands work:
+control shim without replacing Apache's `apache2ctl`. It also verifies that a
+known Certbot systemd timer is active and enabled, repairing a disabled distro
+timer rather than silently inheriting broken renewal automation. It records
+the shim in Certbot's global configuration, so ordinary Apache-plugin commands
+work. The switch then requires `certbot renew --dry-run` to succeed through the
+new service before it completes the migration:
 
 ```sh
 sudo certbot --apache -d example.com
@@ -342,7 +346,9 @@ missing. If that virtual host already points into a nonexistent
 `/etc/letsencrypt/live/` lineage, httpd-rs's configuration error prints the
 literal `certbot certonly --standalone` command needed to create it before
 retrying `sudo httpd-rsctl configtest`; the standalone authenticator requires
-port 80 to be free.
+port 80 to be free. After the service starts, run
+`sudo certbot reconfigure --cert-name NAME --apache` so future renewal does not
+collide with httpd-rs's port 80 listener.
 
 
 ### Default-off compatibility capabilities

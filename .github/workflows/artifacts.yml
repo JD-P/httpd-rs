@@ -382,6 +382,10 @@ jobs:
         shell: bash
         run: tests/certbot_apache_integration.sh release/httpd-rs_*.deb
 
+      - name: Validate a complete Certbot issuance and renewal
+        shell: bash
+        run: tests/certbot_renewal_integration.sh release/httpd-rs_*.deb
+
       - name: Attest release provenance
         uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661 # v3
         with:

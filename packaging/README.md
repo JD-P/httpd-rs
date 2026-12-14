@@ -72,7 +72,19 @@ virtual host already points at a nonexistent `/etc/letsencrypt/live/` lineage,
 httpd-rs keeps the configuration invalid and prints the literal
 `certbot certonly --standalone` command needed to create the lineage before
 retrying `sudo httpd-rsctl configtest`. Port 80 must be free while the
-standalone authenticator runs.
+standalone authenticator runs. After starting httpd-rs, use
+`certbot reconfigure --cert-name NAME --apache`; otherwise a later standalone
+renewal will collide with the active port 80 listener.
+
+When renewal configurations exist, the switch also verifies a known Certbot
+systemd timer (`certbot.timer`, `certbot-renew.timer`, or the snap-managed
+timer). It enables a disabled distro timer rather than silently inheriting
+broken automation. Operators with an external scheduler can acknowledge that
+arrangement with `--allow-unverified-certbot-scheduler`. The switch also
+requires `certbot renew --dry-run` to succeed after httpd-rs starts, rolling
+back the service transition on failure, and then renews any lineage that is
+already due. `--skip-certbot-renewal-test` exists for deliberately offline
+migrations, not as a substitute for that check.
 
 Without first running `httpd-rs-switch`, pass
 `--apache-ctl /usr/lib/httpd-rs/certbot-apachectl` explicitly.

@@ -27,6 +27,8 @@ esac
 assume_yes=false
 run_mode=replace
 run_mode_set=false
+allow_unverified_certbot_scheduler=false
+skip_certbot_renewal_test=false
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -y|--yes)
@@ -48,8 +50,14 @@ while [ "$#" -gt 0 ]; do
             run_mode=concurrent
             run_mode_set=true
             ;;
+        --allow-unverified-certbot-scheduler)
+            allow_unverified_certbot_scheduler=true
+            ;;
+        --skip-certbot-renewal-test)
+            skip_certbot_renewal_test=true
+            ;;
         *)
-            echo "Usage: httpd-rs-switch [--yes] [--replace|--concurrent]" >&2
+            echo "Usage: httpd-rs-switch [--yes] [--replace|--concurrent] [--allow-unverified-certbot-scheduler] [--skip-certbot-renewal-test]" >&2
             exit 2
             ;;
     esac
@@ -100,9 +108,15 @@ certbot_cli_uses_shim=false
 certbot_renewals=0
 certbot_apache_renewals=0
 certbot_unshimmed_renewals=0
+certbot_standalone_renewals=0
+certbot_timer=
+certbot_timer_active=false
+certbot_timer_enabled=false
 temporary=
 transition_started=false
 transition_complete=false
+prior_httpd_rs_active=false
+prior_httpd_rs_enabled=false
 apache_service=
 apache_active=false
 apache_enabled=false
@@ -123,7 +137,14 @@ restore_switch_state() {
     fi
     if [ "$transition_started" = true ] && [ "$transition_complete" != true ]; then
         echo "httpd-rs-switch: restoring the previous web-server service state" >&2
-        "$systemctl_command" disable --now httpd-rs.service >/dev/null 2>&1 || true
+        if [ "$prior_httpd_rs_enabled" = true ]; then
+            if [ "$prior_httpd_rs_active" != true ]; then
+                "$systemctl_command" stop httpd-rs.service >/dev/null 2>&1 || true
+            fi
+            "$systemctl_command" enable httpd-rs.service >/dev/null 2>&1 || true
+        else
+            "$systemctl_command" disable --now httpd-rs.service >/dev/null 2>&1 || true
+        fi
         if [ "$service_alias_created" = true ] \
             && [ -L "$service_alias" ] \
             && [ "$(readlink -- "$service_alias")" = "$service_alias_target" ]; then
@@ -143,6 +164,9 @@ restore_switch_state() {
         fi
         if [ "$legacy_active" = true ]; then
             "$systemctl_command" start "$legacy_service" >/dev/null 2>&1 || true
+        fi
+        if [ "$prior_httpd_rs_active" = true ]; then
+            "$systemctl_command" start httpd-rs.service >/dev/null 2>&1 || true
         fi
     fi
     return "$httpd_rs_switch_status"
@@ -195,6 +219,12 @@ renewal_uses_apache() {
         "$1"
 }
 
+renewal_uses_standalone() {
+    grep -Eiq \
+        '^[[:space:]]*authenticator[[:space:]]*=[[:space:]]*standalone([[:space:]]*(#.*)?)?$' \
+        "$1"
+}
+
 renewal_uses_httpd_rs_shim() {
     grep -Eiq \
         '^[[:space:]]*apache_ctl[[:space:]]*=[[:space:]]*/usr/lib/(httpd-rs|vapache)/certbot-apachectl[[:space:]]*$' \
@@ -244,6 +274,9 @@ inspect_certbot() {
             exit 1
         fi
         certbot_renewals=$((certbot_renewals + 1))
+        if renewal_uses_standalone "$renewal"; then
+            certbot_standalone_renewals=$((certbot_standalone_renewals + 1))
+        fi
         if renewal_uses_apache "$renewal"; then
             if ! grep -Eiq '^[[:space:]]*\[renewalparams\][[:space:]]*$' "$renewal"; then
                 echo "httpd-rs-switch: $renewal has no valid [renewalparams] section" >&2
@@ -255,6 +288,90 @@ inspect_certbot() {
             fi
         fi
     done
+}
+
+inspect_certbot_scheduler() {
+    [ "$certbot_renewals" -gt 0 ] || return 0
+    for candidate in certbot.timer certbot-renew.timer snap.certbot.renew.timer; do
+        candidate_active=false
+        candidate_enabled=false
+        if "$systemctl_command" is-active --quiet "$candidate" 2>/dev/null; then
+            candidate_active=true
+        fi
+        if "$systemctl_command" is-enabled --quiet "$candidate" 2>/dev/null; then
+            candidate_enabled=true
+        fi
+        if [ "$candidate_active" = true ] || [ "$candidate_enabled" = true ] \
+            || "$systemctl_command" list-unit-files "$candidate" --no-legend \
+                2>/dev/null | grep -q "^$candidate"; then
+            certbot_timer=$candidate
+            certbot_timer_active=$candidate_active
+            certbot_timer_enabled=$candidate_enabled
+            # snapd owns the generated timer's persistence. An active snap
+            # timer is sufficient even though systemctl may call it static.
+            if [ "$candidate" = snap.certbot.renew.timer ] \
+                && [ "$candidate_active" = true ]; then
+                certbot_timer_enabled=true
+            fi
+            return 0
+        fi
+    done
+}
+
+ensure_certbot_scheduler() {
+    [ "$certbot_renewals" -gt 0 ] || return 0
+    if [ -z "$certbot_timer" ]; then
+        [ "$allow_unverified_certbot_scheduler" = true ] && return 0
+        echo "httpd-rs-switch: no known automatic Certbot renewal timer is installed" >&2
+        return 1
+    fi
+    if [ "$certbot_timer_active" = true ] \
+        && [ "$certbot_timer_enabled" = true ]; then
+        return 0
+    fi
+    if [ "$certbot_timer" = snap.certbot.renew.timer ]; then
+        echo "httpd-rs-switch: the snap-managed Certbot renewal timer is not active" >&2
+        return 1
+    fi
+    echo "Enabling automatic certificate renewal through $certbot_timer..."
+    "$systemctl_command" enable --now "$certbot_timer"
+}
+
+run_certbot() {
+    certbot_path=$(command -v certbot 2>/dev/null || true)
+    if [ -n "$certbot_path" ]; then
+        if certbot_command=$(httpd_rs_validate_command "$certbot_path" certbot 2>/dev/null); then
+            "$certbot_command" "$@"
+            return
+        fi
+        if [ "$certbot_path" = /snap/bin/certbot ] && [ -L "$certbot_path" ]; then
+            snap_path=$(readlink -e -- "$certbot_path" 2>/dev/null || true)
+            if snap_command=$(httpd_rs_validate_command "$snap_path" snap 2>/dev/null); then
+                "$snap_command" run certbot "$@"
+                return
+            fi
+        fi
+    fi
+    echo "httpd-rs-switch: could not find a controlled Certbot executable" >&2
+    return 1
+}
+
+verify_certbot_renewal() {
+    [ "$certbot_renewals" -gt 0 ] || return 0
+    if [ "$skip_certbot_renewal_test" = true ]; then
+        echo "WARNING: skipping Certbot's staging renewal test by explicit request." >&2
+        return 0
+    fi
+    echo "Testing every Certbot lineage against the staging CA..."
+    if ! run_certbot renew --dry-run --no-random-sleep-on-renew; then
+        echo "httpd-rs-switch: Certbot's staging renewal test failed; restoring the previous web server" >&2
+        return 1
+    fi
+    echo "Renewing any lineages that are currently due..."
+    if ! run_certbot renew --no-random-sleep-on-renew; then
+        echo "httpd-rs-switch: one or more due certificates could not be renewed; restoring the previous web server" >&2
+        return 1
+    fi
 }
 
 set_certbot_cli_apache_control() {
@@ -393,6 +510,12 @@ configure_certbot() {
 }
 
 inspect_certbot
+inspect_certbot_scheduler
+
+"$systemctl_command" is-active --quiet httpd-rs.service 2>/dev/null \
+    && prior_httpd_rs_active=true
+"$systemctl_command" is-enabled --quiet httpd-rs.service 2>/dev/null \
+    && prior_httpd_rs_enabled=true
 
 managed_httpd_alias=false
 if httpd_rs_managed_httpd_alias; then
@@ -495,12 +618,33 @@ fi
 if [ "$certbot_renewals" -gt 0 ]; then
     echo "Detected $certbot_renewals Certbot renewal configuration(s)."
     echo "The switch will install a httpd-rs deploy hook for successful renewals."
+    if [ "$skip_certbot_renewal_test" != true ]; then
+        echo "After httpd-rs starts, the switch will test every lineage and renew certificates that are due."
+    fi
+    if [ -n "$certbot_timer" ]; then
+        echo "Detected $certbot_timer (active=$certbot_timer_active, enabled=$certbot_timer_enabled)."
+        if [ "$certbot_timer_active" != true ] \
+            || [ "$certbot_timer_enabled" != true ]; then
+            echo "The switch will enable and start that renewal timer."
+        fi
+    elif [ "$allow_unverified_certbot_scheduler" = true ]; then
+        echo "WARNING: no known Certbot renewal timer was found; external automation must run certbot renew." >&2
+    else
+        echo "httpd-rs-switch: no known Certbot renewal timer was found" >&2
+        echo "httpd-rs-switch: install/enable Certbot's timer, or explicitly pass --allow-unverified-certbot-scheduler for external automation" >&2
+        exit 1
+    fi
 fi
 if [ "$certbot_apache_renewals" -gt 0 ]; then
     echo "Detected $certbot_apache_renewals renewal configuration(s) using Certbot's Apache plugin."
     if [ "$certbot_unshimmed_renewals" -gt 0 ]; then
         echo "The switch will route those renewals through httpd-rs's Apache-control shim."
     fi
+fi
+if [ "$certbot_standalone_renewals" -gt 0 ]; then
+    echo "WARNING: detected $certbot_standalone_renewals standalone Certbot renewal configuration(s)." >&2
+    echo "Standalone renewal cannot bind port 80 while httpd-rs is active unless explicit stop/start hooks are configured." >&2
+    echo "Reconfigure each served lineage with 'sudo certbot reconfigure --cert-name NAME --apache'." >&2
 fi
 
 if [ "$assume_yes" != true ]; then
@@ -543,6 +687,8 @@ if [ "$use_httpd_alias" = true ]; then
         exit 1
     fi
     if "$systemctl_command" start httpd.service; then
+        verify_certbot_renewal
+        ensure_certbot_scheduler
         transition_complete=true
         if [ "$run_mode" = concurrent ]; then
             echo "httpd.service is enabled and running httpd-rs concurrently; the Apache service was left unchanged."
@@ -553,6 +699,8 @@ if [ "$use_httpd_alias" = true ]; then
     fi
 else
     if "$systemctl_command" enable --now httpd-rs.service; then
+        verify_certbot_renewal
+        ensure_certbot_scheduler
         transition_complete=true
         echo "httpd-rs.service is enabled and running concurrently; the Apache service was left unchanged."
         exit 0
