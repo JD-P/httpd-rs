@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "httpd-rs"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "base64",
  "bcrypt",
@@ -423,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "httpd-rs-os"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "libc",
  "rustix",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "httpd-rs-pcre2"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "httpd-rs-verified",
  "pcre2",
@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "httpd-rs-verified"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "vstd",
 ]

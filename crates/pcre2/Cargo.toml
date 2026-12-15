@@ -9,7 +9,7 @@ repository.workspace = true
 [dependencies]
 regex-automata = "0.4"
 regex-syntax = "0.8"
-httpd-rs-verified = { path = "../verified", version = "0.2.3" }
+httpd-rs-verified = { path = "../verified", version = "0.3.0" }
 
 [dev-dependencies]
 # This is an oracle only. It is absent from httpd-rs's normal dependency
