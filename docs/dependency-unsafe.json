@@ -350,10 +350,10 @@
       "build_script": false,
       "native_files": 0
     },
-    "pin-project-lite@0.2.17": {
-      "unsafe_tokens": 9,
+    "pin-project-lite@0.2.19": {
+      "unsafe_tokens": 12,
       "unsafe_blocks": 7,
-      "unsafe_declarations": 2,
+      "unsafe_declarations": 5,
       "rust_files": 1,
       "build_script": false,
       "native_files": 0

@@ -39,37 +39,41 @@ BASELINE = Path(
     )
 )
 
+# Derive the inventory from the normal-production module declarations instead
+# of maintaining a second hand-written list.  The old list silently omitted
+# new modules such as config_ir and nginx_frontend.  Explicitly cfg-gated
+# test/fuzz modules are removed; all other declarations are included regardless
+# of their position, so adding a production module cannot evade the ratchet.
+def production_modules() -> list[tuple[str, str, float]]:
+    lib_path = ROOT / "crates" / "server" / "src" / "lib.rs"
+    source = lib_path.read_text()
+    names = re.findall(
+        r"^(?:pub\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
+        source,
+        re.MULTILINE,
+    )
+    test_only = set(
+        re.findall(
+            r'#\[cfg\(any\(test,\s*feature = "fuzzing"\)\)\]\s*'
+            r"(?:pub\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
+            source,
+        )
+    )
+    names = [name for name in names if name not in test_only]
+    if not test_only:
+        raise SystemExit("cannot find the explicit test/fuzz-only module in lib.rs")
+    if not names or len(names) != len(set(names)):
+        raise SystemExit("invalid or duplicate normal-production modules in lib.rs")
+    modules = []
+    modules.extend(
+        (name, f"crates/server/src/{name}.rs", 100.0) for name in sorted(names)
+    )
+    modules.append(("main", "crates/server/src/main.rs", 100.0))
+    return modules
+
+
 # (name, source path, required percentage).
-MODULES = [
-    ("access", "crates/server/src/access.rs", 100.0),
-    ("auth", "crates/server/src/auth.rs", 100.0),
-    ("cache", "crates/server/src/cache.rs", 100.0),
-    ("cgi", "crates/server/src/cgi.rs", 100.0),
-    ("compression", "crates/server/src/compression.rs", 100.0),
-    ("config", "crates/server/src/config.rs", 100.0),
-    ("config_frontend", "crates/server/src/config_frontend.rs", 100.0),
-    ("expires", "crates/server/src/expires.rs", 100.0),
-    ("expr", "crates/server/src/expr.rs", 100.0),
-    ("fastcgi", "crates/server/src/fastcgi.rs", 100.0),
-    ("files", "crates/server/src/files.rs", 100.0),
-    ("h2", "crates/server/src/h2.rs", 100.0),
-    ("htaccess", "crates/server/src/htaccess.rs", 100.0),
-    ("http", "crates/server/src/http.rs", 100.0),
-    ("log", "crates/server/src/log.rs", 100.0),
-    ("main", "crates/server/src/main.rs", 100.0),
-    ("ocsp", "crates/server/src/ocsp.rs", 100.0),
-    ("policy_ref", "crates/server/src/policy_ref.rs", 100.0),
-    ("process", "crates/server/src/process.rs", 100.0),
-    ("proxy", "crates/server/src/proxy.rs", 100.0),
-    ("request_plan", "crates/server/src/request_plan.rs", 100.0),
-    ("resource", "crates/server/src/resource.rs", 100.0),
-    ("rewrite", "crates/server/src/rewrite.rs", 100.0),
-    ("scope_policy", "crates/server/src/scope_policy.rs", 100.0),
-    ("server", "crates/server/src/server.rs", 100.0),
-    ("status", "crates/server/src/status.rs", 100.0),
-    ("tls", "crates/server/src/tls.rs", 100.0),
-    ("util", "crates/server/src/util.rs", 100.0),
-]
+MODULES = production_modules()
 
 ENFORCED = {name for name, _, _ in MODULES}
 

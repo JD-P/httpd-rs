@@ -48425,6 +48425,44 @@
         "nginx_route_selection_work",
         "request_resource_effect_closure"
       ],
+      "code": "for _ in 0..2 {",
+      "effect": "cpu-iteration",
+      "function": "assert_named_upstream_transports",
+      "id": "f2ce619953923ee78c16",
+      "path": "crates/server/src/nginx_frontend.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "nginx-frontend-and-ir-bounds",
+      "closure_disposition": "proved-constant-bound",
+      "closure_evidence": "the nginx loader has hard per-file, aggregate-byte, include-depth/count/directory-entry, syntax-node, argument and token ceilings; lowering additionally caps servers, names, routes, transformation segments/bytes and total source-derived structure. The 64 MiB derived-policy estimate is a conservative operational rejection threshold rather than an exact allocator proof; the finite source/node/route ceilings provide the underlying constant-bound warrant. Request-time route selection consumes the verified matcher/path work charge, transformation output is capped at 16 KiB, and indexed route/name winners are differentially checked against independent linear references",
+      "closure_verification_targets": [
+        "nginx_literal_candidate_better",
+        "nginx_route_winner_class",
+        "nginx_server_name_winner_class",
+        "nginx_route_selection_work",
+        "request_resource_effect_closure"
+      ],
+      "code": "for (path, scheme) in [",
+      "effect": "cpu-iteration",
+      "function": "assert_named_upstream_transports",
+      "id": "fdae557f42dc8bf2a918",
+      "path": "crates/server/src/nginx_frontend.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "nginx-frontend-and-ir-bounds",
+      "closure_disposition": "proved-constant-bound",
+      "closure_evidence": "the nginx loader has hard per-file, aggregate-byte, include-depth/count/directory-entry, syntax-node, argument and token ceilings; lowering additionally caps servers, names, routes, transformation segments/bytes and total source-derived structure. The 64 MiB derived-policy estimate is a conservative operational rejection threshold rather than an exact allocator proof; the finite source/node/route ceilings provide the underlying constant-bound warrant. Request-time route selection consumes the verified matcher/path work charge, transformation output is capped at 16 KiB, and indexed route/name winners are differentially checked against independent linear references",
+      "closure_verification_targets": [
+        "nginx_literal_candidate_better",
+        "nginx_route_winner_class",
+        "nginx_server_name_winner_class",
+        "nginx_route_selection_work",
+        "request_resource_effect_closure"
+      ],
       "code": "for path in self.include_paths(&node.args[0], &node.loc) {",
       "effect": "cpu-iteration",
       "function": "expand_includes",
@@ -49461,10 +49499,10 @@
         "nginx_route_selection_work",
         "request_resource_effect_closure"
       ],
-      "code": "warnings: Vec::new(),",
+      "code": "upstreams: HashMap::new(),",
       "effect": "heap-allocation",
       "function": "lower",
-      "id": "9046880d3818866510d2",
+      "id": "8aaca5bd094f82dc8a4f",
       "path": "crates/server/src/nginx_frontend.rs",
       "status": "review-required"
     },
@@ -49480,10 +49518,10 @@
         "nginx_route_selection_work",
         "request_resource_effect_closure"
       ],
-      "code": "upstreams: HashSet::new(),",
+      "code": "warnings: Vec::new(),",
       "effect": "heap-allocation",
       "function": "lower",
-      "id": "9a93f3cfb10614a1d95f",
+      "id": "9046880d3818866510d2",
       "path": "crates/server/src/nginx_frontend.rs",
       "status": "review-required"
     },
@@ -51042,10 +51080,10 @@
         "nginx_route_selection_work",
         "request_resource_effect_closure"
       ],
-      "code": "self.directive(child, \"BalancerMember\", vec![backend]);",
-      "effect": "heap-allocation",
+      "code": "for (identity, tls) in [(&identities.http, false), (&identities.https, true)] {",
+      "effect": "cpu-iteration",
       "function": "lower_upstream",
-      "id": "0735edde6540700dec5d",
+      "id": "760ea988b687b10e4c1c",
       "path": "crates/server/src/nginx_frontend.rs",
       "status": "review-required"
     },
@@ -51061,7 +51099,64 @@
         "nginx_route_selection_work",
         "request_resource_effect_closure"
       ],
-      "code": "self.emit_section_start(node, \"proxy\".into(), vec![format!(\"balancer://{name}\")]);",
+      "code": "for (child, (http, https)) in &members {",
+      "effect": "cpu-iteration",
+      "function": "lower_upstream",
+      "id": "c0f35587b0a61af13e9f",
+      "path": "crates/server/src/nginx_frontend.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "nginx-frontend-and-ir-bounds",
+      "closure_disposition": "proved-constant-bound",
+      "closure_evidence": "the nginx loader has hard per-file, aggregate-byte, include-depth/count/directory-entry, syntax-node, argument and token ceilings; lowering additionally caps servers, names, routes, transformation segments/bytes and total source-derived structure. The 64 MiB derived-policy estimate is a conservative operational rejection threshold rather than an exact allocator proof; the finite source/node/route ceilings provide the underlying constant-bound warrant. Request-time route selection consumes the verified matcher/path work charge, transformation output is capped at 16 KiB, and indexed route/name winners are differentially checked against independent linear references",
+      "closure_verification_targets": [
+        "nginx_literal_candidate_better",
+        "nginx_route_winner_class",
+        "nginx_server_name_winner_class",
+        "nginx_route_selection_work",
+        "request_resource_effect_closure"
+      ],
+      "code": "vec![if tls { https.clone() } else { http.clone() }],",
+      "effect": "heap-allocation",
+      "function": "lower_upstream",
+      "id": "3379a1162b414ce2b8e0",
+      "path": "crates/server/src/nginx_frontend.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "nginx-frontend-and-ir-bounds",
+      "closure_disposition": "proved-constant-bound",
+      "closure_evidence": "the nginx loader has hard per-file, aggregate-byte, include-depth/count/directory-entry, syntax-node, argument and token ceilings; lowering additionally caps servers, names, routes, transformation segments/bytes and total source-derived structure. The 64 MiB derived-policy estimate is a conservative operational rejection threshold rather than an exact allocator proof; the finite source/node/route ceilings provide the underlying constant-bound warrant. Request-time route selection consumes the verified matcher/path work charge, transformation output is capped at 16 KiB, and indexed route/name winners are differentially checked against independent linear references",
+      "closure_verification_targets": [
+        "nginx_literal_candidate_better",
+        "nginx_route_winner_class",
+        "nginx_server_name_winner_class",
+        "nginx_route_selection_work",
+        "request_resource_effect_closure"
+      ],
+      "code": "let mut members = Vec::new();",
+      "effect": "heap-allocation",
+      "function": "lower_upstream",
+      "id": "4c32776521babef5d6b3",
+      "path": "crates/server/src/nginx_frontend.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "nginx-frontend-and-ir-bounds",
+      "closure_disposition": "proved-constant-bound",
+      "closure_evidence": "the nginx loader has hard per-file, aggregate-byte, include-depth/count/directory-entry, syntax-node, argument and token ceilings; lowering additionally caps servers, names, routes, transformation segments/bytes and total source-derived structure. The 64 MiB derived-policy estimate is a conservative operational rejection threshold rather than an exact allocator proof; the finite source/node/route ceilings provide the underlying constant-bound warrant. Request-time route selection consumes the verified matcher/path work charge, transformation output is capped at 16 KiB, and indexed route/name winners are differentially checked against independent linear references",
+      "closure_verification_targets": [
+        "nginx_literal_candidate_better",
+        "nginx_route_winner_class",
+        "nginx_server_name_winner_class",
+        "nginx_route_selection_work",
+        "request_resource_effect_closure"
+      ],
+      "code": "self.emit_section_start(node, \"proxy\".into(), vec![format!(\"balancer://{identity}\")]);",
       "effect": "heap-allocation",
       "function": "lower_upstream",
       "id": "66e83f965e3c2a30a770",
@@ -64719,50 +64814,6 @@
         "request_resource_effect_closure",
         "terminal_sink_gate"
       ],
-      "code": "return Some(String::new());",
-      "effect": "heap-allocation",
-      "function": "alias_remainder",
-      "id": "3c6b25ae50ee1660fee7",
-      "path": "crates/server/src/server.rs",
-      "status": "review-required"
-    },
-    {
-      "accounting_evidence": [],
-      "closure_contract": "request-runtime-typed-leases",
-      "closure_disposition": "typed-lease",
-      "closure_evidence": "request-reachable entrypoints carry ResourceContext and consume the module's typed slot/byte/disk/transport/rate lease before variable work; request-controlled queue and blocking-task handoffs move an AsyncWorkLease into the child so cancellation of the waiter cannot release accounting before child exit; synchronous filesystem and dependency calls without a narrower response/backend/helper contract acquire a re-entrant BlockingIoLease under the same request lineage and reject new calls after cancellation; shared maps and caches combine cardinality and byte ceilings through one verified insertion predicate and queues are physically bounded and ownership-carrying; every direct dependency belongs to a closed manifest class and request/backend-influenced variable-cost entry points consume one input/work/workspace dependency predicate under their typed owner; tests/resource_inventory.py rejects unbounded channels, lost shared-state evidence, manifest drift and new unreviewed dependency namespace occurrences; bounded pure projections remain covered by that owning request phase",
-      "closure_verification_targets": [
-        "resource_budget_admit",
-        "shared_map_insert_admit",
-        "shared_queue_push_admit",
-        "dependency_call_admit",
-        "async_work_handoff_admit",
-        "blocking_io_start_admit",
-        "request_resource_effect_closure",
-        "terminal_sink_gate"
-      ],
-      "code": "Some(String::new())",
-      "effect": "heap-allocation",
-      "function": "alias_remainder",
-      "id": "dfa74d3aa3ed9a017958",
-      "path": "crates/server/src/server.rs",
-      "status": "review-required"
-    },
-    {
-      "accounting_evidence": [],
-      "closure_contract": "request-runtime-typed-leases",
-      "closure_disposition": "typed-lease",
-      "closure_evidence": "request-reachable entrypoints carry ResourceContext and consume the module's typed slot/byte/disk/transport/rate lease before variable work; request-controlled queue and blocking-task handoffs move an AsyncWorkLease into the child so cancellation of the waiter cannot release accounting before child exit; synchronous filesystem and dependency calls without a narrower response/backend/helper contract acquire a re-entrant BlockingIoLease under the same request lineage and reject new calls after cancellation; shared maps and caches combine cardinality and byte ceilings through one verified insertion predicate and queues are physically bounded and ownership-carrying; every direct dependency belongs to a closed manifest class and request/backend-influenced variable-cost entry points consume one input/work/workspace dependency predicate under their typed owner; tests/resource_inventory.py rejects unbounded channels, lost shared-state evidence, manifest drift and new unreviewed dependency namespace occurrences; bounded pure projections remain covered by that owning request phase",
-      "closure_verification_targets": [
-        "resource_budget_admit",
-        "shared_map_insert_admit",
-        "shared_queue_push_admit",
-        "dependency_call_admit",
-        "async_work_handoff_admit",
-        "blocking_io_start_admit",
-        "request_resource_effect_closure",
-        "terminal_sink_gate"
-      ],
       "code": "let mut methods = vec![\"GET\", \"HEAD\", \"POST\", \"OPTIONS\"];",
       "effect": "heap-allocation",
       "function": "allowed_methods",
@@ -66383,56 +66434,6 @@
         "request_resource_effect_closure",
         "terminal_sink_gate"
       ],
-      "code": "let mut url_path = match String::from_utf8(norm.clone()) {",
-      "effect": "heap-allocation",
-      "function": "handle_connection_inner",
-      "id": "c88393cd40de8c2165bd",
-      "path": "crates/server/src/server.rs",
-      "status": "accounted-context"
-    },
-    {
-      "accounting_evidence": [
-        "ResidentLease",
-        "admit_resident"
-      ],
-      "closure_contract": "request-runtime-typed-leases",
-      "closure_disposition": "typed-lease",
-      "closure_evidence": "request-reachable entrypoints carry ResourceContext and consume the module's typed slot/byte/disk/transport/rate lease before variable work; request-controlled queue and blocking-task handoffs move an AsyncWorkLease into the child so cancellation of the waiter cannot release accounting before child exit; synchronous filesystem and dependency calls without a narrower response/backend/helper contract acquire a re-entrant BlockingIoLease under the same request lineage and reject new calls after cancellation; shared maps and caches combine cardinality and byte ceilings through one verified insertion predicate and queues are physically bounded and ownership-carrying; every direct dependency belongs to a closed manifest class and request/backend-influenced variable-cost entry points consume one input/work/workspace dependency predicate under their typed owner; tests/resource_inventory.py rejects unbounded channels, lost shared-state evidence, manifest drift and new unreviewed dependency namespace occurrences; bounded pure projections remain covered by that owning request phase",
-      "closure_verification_targets": [
-        "resource_budget_admit",
-        "shared_map_insert_admit",
-        "shared_queue_push_admit",
-        "dependency_call_admit",
-        "async_work_handoff_admit",
-        "blocking_io_start_admit",
-        "request_resource_effect_closure",
-        "terminal_sink_gate"
-      ],
-      "code": "let mut proxy_urls = vec![target.proxy_url.as_str()];",
-      "effect": "heap-allocation",
-      "function": "handle_connection_inner",
-      "id": "e759801fcd6283c5705c",
-      "path": "crates/server/src/server.rs",
-      "status": "accounted-context"
-    },
-    {
-      "accounting_evidence": [
-        "ResidentLease",
-        "admit_resident"
-      ],
-      "closure_contract": "request-runtime-typed-leases",
-      "closure_disposition": "typed-lease",
-      "closure_evidence": "request-reachable entrypoints carry ResourceContext and consume the module's typed slot/byte/disk/transport/rate lease before variable work; request-controlled queue and blocking-task handoffs move an AsyncWorkLease into the child so cancellation of the waiter cannot release accounting before child exit; synchronous filesystem and dependency calls without a narrower response/backend/helper contract acquire a re-entrant BlockingIoLease under the same request lineage and reject new calls after cancellation; shared maps and caches combine cardinality and byte ceilings through one verified insertion predicate and queues are physically bounded and ownership-carrying; every direct dependency belongs to a closed manifest class and request/backend-influenced variable-cost entry points consume one input/work/workspace dependency predicate under their typed owner; tests/resource_inventory.py rejects unbounded channels, lost shared-state evidence, manifest drift and new unreviewed dependency namespace occurrences; bounded pure projections remain covered by that owning request phase",
-      "closure_verification_targets": [
-        "resource_budget_admit",
-        "shared_map_insert_admit",
-        "shared_queue_push_admit",
-        "dependency_call_admit",
-        "async_work_handoff_admit",
-        "blocking_io_start_admit",
-        "request_resource_effect_closure",
-        "terminal_sink_gate"
-      ],
       "code": "r.headers.push((\"Connection\".into(), b\"close\".to_vec()));",
       "effect": "heap-allocation",
       "function": "handle_connection_inner",
@@ -66682,28 +66683,6 @@
       "effect": "cpu-iteration",
       "function": "map_path_with_provenance",
       "id": "1c804ad7a4a5b2e3d7a6",
-      "path": "crates/server/src/server.rs",
-      "status": "review-required"
-    },
-    {
-      "accounting_evidence": [],
-      "closure_contract": "request-runtime-typed-leases",
-      "closure_disposition": "typed-lease",
-      "closure_evidence": "request-reachable entrypoints carry ResourceContext and consume the module's typed slot/byte/disk/transport/rate lease before variable work; request-controlled queue and blocking-task handoffs move an AsyncWorkLease into the child so cancellation of the waiter cannot release accounting before child exit; synchronous filesystem and dependency calls without a narrower response/backend/helper contract acquire a re-entrant BlockingIoLease under the same request lineage and reject new calls after cancellation; shared maps and caches combine cardinality and byte ceilings through one verified insertion predicate and queues are physically bounded and ownership-carrying; every direct dependency belongs to a closed manifest class and request/backend-influenced variable-cost entry points consume one input/work/workspace dependency predicate under their typed owner; tests/resource_inventory.py rejects unbounded channels, lost shared-state evidence, manifest drift and new unreviewed dependency namespace occurrences; bounded pure projections remain covered by that owning request phase",
-      "closure_verification_targets": [
-        "resource_budget_admit",
-        "shared_map_insert_admit",
-        "shared_queue_push_admit",
-        "dependency_call_admit",
-        "async_work_handoff_admit",
-        "blocking_io_start_admit",
-        "request_resource_effect_closure",
-        "terminal_sink_gate"
-      ],
-      "code": "let url = String::from_utf8_lossy(norm);",
-      "effect": "heap-allocation",
-      "function": "map_path_with_provenance",
-      "id": "6759988f017592d35cc8",
       "path": "crates/server/src/server.rs",
       "status": "review-required"
     },
@@ -70888,8 +70867,8 @@
       ],
       "code": "captures: &httpd_rs_pcre2::bytes::Captures<'_>,",
       "effect": "compression-regex-crypto",
-      "function": "expand_regex_captures",
-      "id": "287fcad7fd8ea2556647",
+      "function": "expand_regex_capture_bytes",
+      "id": "9b8a0b34dd5828715ae4",
       "path": "crates/server/src/util.rs",
       "status": "review-required"
     },
@@ -70910,10 +70889,10 @@
         "request_resource_effect_closure",
         "terminal_sink_gate"
       ],
-      "code": "for index in (0..captures.len()).rev() {",
+      "code": "for index in 0..captures.len() {",
       "effect": "cpu-iteration",
-      "function": "expand_regex_captures",
-      "id": "54ef1a23e92b018ad9fa",
+      "function": "expand_regex_capture_bytes",
+      "id": "210a5843f77b40ac2102",
       "path": "crates/server/src/util.rs",
       "status": "accounted-context"
     },
@@ -70932,10 +70911,54 @@
         "request_resource_effect_closure",
         "terminal_sink_gate"
       ],
-      "code": ".map(|matched| String::from_utf8_lossy(matched.as_bytes()))",
+      "code": "let mut projected = Vec::with_capacity(captures.len());",
+      "effect": "heap-allocation",
+      "function": "expand_regex_capture_bytes",
+      "id": "368c2e6cb8bd9b5781f6",
+      "path": "crates/server/src/util.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "request-runtime-typed-leases",
+      "closure_disposition": "typed-lease",
+      "closure_evidence": "request-reachable entrypoints carry ResourceContext and consume the module's typed slot/byte/disk/transport/rate lease before variable work; request-controlled queue and blocking-task handoffs move an AsyncWorkLease into the child so cancellation of the waiter cannot release accounting before child exit; synchronous filesystem and dependency calls without a narrower response/backend/helper contract acquire a re-entrant BlockingIoLease under the same request lineage and reject new calls after cancellation; shared maps and caches combine cardinality and byte ceilings through one verified insertion predicate and queues are physically bounded and ownership-carrying; every direct dependency belongs to a closed manifest class and request/backend-influenced variable-cost entry points consume one input/work/workspace dependency predicate under their typed owner; tests/resource_inventory.py rejects unbounded channels, lost shared-state evidence, manifest drift and new unreviewed dependency namespace occurrences; bounded pure projections remain covered by that owning request phase",
+      "closure_verification_targets": [
+        "resource_budget_admit",
+        "shared_map_insert_admit",
+        "shared_queue_push_admit",
+        "dependency_call_admit",
+        "async_work_handoff_admit",
+        "blocking_io_start_admit",
+        "request_resource_effect_closure",
+        "terminal_sink_gate"
+      ],
+      "code": "captures: &httpd_rs_pcre2::bytes::Captures<'_>,",
+      "effect": "compression-regex-crypto",
+      "function": "expand_regex_captures",
+      "id": "287fcad7fd8ea2556647",
+      "path": "crates/server/src/util.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "request-runtime-typed-leases",
+      "closure_disposition": "typed-lease",
+      "closure_evidence": "request-reachable entrypoints carry ResourceContext and consume the module's typed slot/byte/disk/transport/rate lease before variable work; request-controlled queue and blocking-task handoffs move an AsyncWorkLease into the child so cancellation of the waiter cannot release accounting before child exit; synchronous filesystem and dependency calls without a narrower response/backend/helper contract acquire a re-entrant BlockingIoLease under the same request lineage and reject new calls after cancellation; shared maps and caches combine cardinality and byte ceilings through one verified insertion predicate and queues are physically bounded and ownership-carrying; every direct dependency belongs to a closed manifest class and request/backend-influenced variable-cost entry points consume one input/work/workspace dependency predicate under their typed owner; tests/resource_inventory.py rejects unbounded channels, lost shared-state evidence, manifest drift and new unreviewed dependency namespace occurrences; bounded pure projections remain covered by that owning request phase",
+      "closure_verification_targets": [
+        "resource_budget_admit",
+        "shared_map_insert_admit",
+        "shared_queue_push_admit",
+        "dependency_call_admit",
+        "async_work_handoff_admit",
+        "blocking_io_start_admit",
+        "request_resource_effect_closure",
+        "terminal_sink_gate"
+      ],
+      "code": "String::from_utf8(expand_regex_capture_bytes(template, subject, captures)?.into_bytes()).ok()",
       "effect": "heap-allocation",
       "function": "expand_regex_captures",
-      "id": "7cf84de3ee2f51c6f4c5",
+      "id": "d564d6880c084b22e399",
       "path": "crates/server/src/util.rs",
       "status": "review-required"
     },
@@ -75216,33 +75239,33 @@
       "status": "external-source-inventory"
     }
   ],
-  "source_sha256": "aa1fc475a68a6597d19ce2c9423b4f4375cd3fbed0684ac3e92478dda6a45050",
+  "source_sha256": "e0576e5fd78586dcf49805db75e3f580ca4dd2e6f92a427ac21baa2db4b880ff",
   "summary": {
     "by_closure_disposition": {
       "external-assumption": 409,
-      "proved-constant-bound": 1134,
-      "typed-lease": 2095
+      "proved-constant-bound": 1139,
+      "typed-lease": 2092
     },
     "by_effect": {
-      "compression-regex-crypto": 77,
-      "cpu-iteration": 981,
+      "compression-regex-crypto": 78,
+      "cpu-iteration": 985,
       "data-growth": 436,
       "filesystem": 152,
-      "heap-allocation": 1262,
+      "heap-allocation": 1259,
       "network": 37,
       "synchronization": 285,
       "task-process": 46,
       "unsafe-ffi-syscall": 362
     },
     "by_status": {
-      "accounted-context": 709,
+      "accounted-context": 707,
       "accounting-boundary": 63,
       "audited-gateway": 327,
       "external-source-inventory": 199,
       "local-bound-candidate": 15,
-      "review-required": 2325
+      "review-required": 2329
     },
-    "effect_sites": 3638,
+    "effect_sites": 3640,
     "files": 59,
     "unclassified_effect_sites": 0
   }

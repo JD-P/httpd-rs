@@ -440,7 +440,7 @@ def main() -> int:
         "try_filesystem_work_in", "try_blocking_io_in", "begin_blocking_io",
         "try_compression_in", "try_async_work", "try_disk", "try_transport_buffers",
         "try_tls_handshake", "try_rewrite_program",
-        "attribute_context(resource_context", "enter_resource_context(resource_context",
+        "attribute_context(resource_context", "enter_resource_context(pre_identity_context",
     ):
         if required not in all_source:
             errors.append(f"hierarchical integration marker disappeared: {required}")

@@ -2797,6 +2797,56 @@ AddHandler cgi-script .cgi
         self.assertIn(b"WALLET-F68-EXEC", body)
 
 
+class CertbotStyleAliasRewriteTests(unittest.TestCase):
+    """Absolute filesystem rewrites below an Alias retain the public URL."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not HTTPD_RS.exists():
+            raise unittest.SkipTest(f"missing {HTTPD_RS}")
+        cls.base = Path(tempfile.mkdtemp(prefix="httpd-rs-certbot-alias-", dir=TEST_TMPDIR))
+        cls.base.chmod(0o755)
+        cls.www = cls.base / "www"
+        cls.challenges = cls.base / "http_challenges"
+        cls.logs = cls.base / "logs"
+        for directory in (cls.www, cls.challenges, cls.logs):
+            directory.mkdir(parents=True, exist_ok=True)
+            directory.chmod(0o755)
+        cls.token = "HttpdRsCertbotToken_123-abc"
+        (cls.challenges / cls.token).write_text("CERTBOT-ALIAS-CONTROL\n")
+        cls.port = free_port()
+        config = f'''ServerRoot "{cls.base}"
+Listen 127.0.0.1:{cls.port}
+ServerName localhost
+PidFile "{cls.logs / 'httpd.pid'}"
+ErrorLog "{cls.logs / 'error.log'}"
+DocumentRoot "{cls.www}"
+RewriteEngine On
+Alias "/.well-known/acme-challenge/" "{cls.challenges}/"
+RewriteRule "^/\\.well-known/acme-challenge/([A-Za-z0-9-_=]+)$" "{cls.challenges}/$1" [END]
+<Directory />
+    Require all denied
+</Directory>
+<Directory "{cls.challenges}">
+    Require all granted
+</Directory>
+'''
+        cls.proc, _ = start_httpd_rs(cls.base, config)
+
+    @classmethod
+    def tearDownClass(cls):
+        stop_httpd_rs(getattr(cls, "proc", None))
+        shutil.rmtree(getattr(cls, "base", Path("/nonexistent")), ignore_errors=True)
+
+    def test_filesystem_rewrite_keeps_alias_mapping_identity(self):
+        status, _, body = request(
+            self.port, f"/.well-known/acme-challenge/{self.token}"
+        )
+        self.assertEqual(status, 200, body[:300])
+        self.assertIn(b"CERTBOT-ALIAS-CONTROL", body)
+        self.assertIsNone(self.proc.poll())
+
+
 class UnsafePrefixStatWarningTests(unittest.TestCase):
     """[UnsafePrefixStat] is inert but must be acknowledged in the log (H2c/F32)."""
 

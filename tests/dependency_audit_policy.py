@@ -24,7 +24,11 @@ REQUIRED_IMPORTS = {
 REQUIRED_LOCAL_AUDITS = {
     "bitflags",
     "linux-raw-sys",
+    "pin-project-lite",
     "rustix",
+    "serde",
+    "serde_core",
+    "serde_derive",
     "smallvec",
     "webpki-roots",
 }

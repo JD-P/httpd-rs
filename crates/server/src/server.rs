@@ -5795,7 +5795,6 @@ fn authorize_resolved_target(
     public_url: &str,
     base_scope: &Scope,
     proxy_url: Option<&str>,
-    mapping_root: &Path,
     local_port: u16,
     server_name: &str,
     local_ip: &str,
@@ -5833,7 +5832,12 @@ fn authorize_resolved_target(
         target_url,
         req,
         peer,
-        mapping_root,
+        // The lexical plan is the authoritative URL-mapping decision for
+        // this target.  In particular, a symlink reached through Alias may
+        // have a canonical URL under DocumentRoot; carrying the caller's
+        // original Alias root into that second identity makes an otherwise
+        // coherent explicit-target plan fail its root/provenance check.
+        lexical_target_plan.root(),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -5992,10 +5996,6 @@ pub(crate) fn autoindex_entry_visible(
     server_name: &str,
     local_ip: &str,
 ) -> Result<bool, Response> {
-    let mapping_root = CanonicalTarget::from_url_path(target_url)
-        .and_then(|target| RequestPlan::resolve_for_request(cfg, vhost, target, req).ok())
-        .map(|plan| plan.root().to_path_buf())
-        .ok_or_else(Response::policy_error)?;
     match authorize_resolved_target(
         cfg,
         vhost,
@@ -6006,7 +6006,6 @@ pub(crate) fn autoindex_entry_visible(
         target_url,
         base_scope,
         None,
-        &mapping_root,
         local_port,
         server_name,
         local_ip,
@@ -6917,6 +6916,29 @@ fn run_url_translation_phase(
                             local_ip,
                         ));
                     }
+                    let query_changed = query != current_req.query;
+                    if let Some((url_path, fs_hint)) = original_identity {
+                        original = Some((
+                            url_path,
+                            fs_hint,
+                            CapturedUrlScope::Shared(Arc::clone(&scope)),
+                        ));
+                    }
+                    // A verified filesystem override changes the selected
+                    // file, not the request's URL identity. Treating its
+                    // absolute path as a new URL made a target below an Alias
+                    // appear to belong to DocumentRoot, so the explicit-plan
+                    // root/provenance check correctly rejected it. Keep the
+                    // canonical URL and carry the descriptor-bound target in
+                    // `filesystem` instead.
+                    if filesystem.is_some() {
+                        if query_changed {
+                            let mut rewritten = current_req.clone();
+                            rewritten.query = query;
+                            owned_req = Some(rewritten);
+                        }
+                        break;
+                    }
                     let Some(rewritten_target) = canonicalize_rewrite_target(&path) else {
                         return UrlPhaseResult::Terminal(error_response(
                             cfg,
@@ -6932,18 +6954,11 @@ fn run_url_translation_phase(
                         ));
                     };
                     let same_target =
-                        rewritten_target.url_path == target.url_path && query == current_req.query;
-                    if !same_target && query != current_req.query {
+                        rewritten_target.url_path == target.url_path && !query_changed;
+                    if query_changed {
                         let mut rewritten = current_req.clone();
                         rewritten.query = query;
                         owned_req = Some(rewritten);
-                    }
-                    if let Some((url_path, fs_hint)) = original_identity {
-                        original = Some((
-                            url_path,
-                            fs_hint,
-                            CapturedUrlScope::Shared(Arc::clone(&scope)),
-                        ));
                     }
                     target = rewritten_target;
                     // An effects-only rule (`RewriteRule ... - [E=...]`) must
@@ -6953,9 +6968,6 @@ fn run_url_translation_phase(
                     // the scope once with the accumulated effects while
                     // suppressing another rewrite pass over the same target.
                     stop_rewriting = final_pass || same_target;
-                    if filesystem.is_some() {
-                        break;
-                    }
                     // The configuration compiler can prove that some target
                     // URLs cannot rewrite, redirect, or enter a backend in
                     // URL space. In that case the filesystem plan will still
@@ -8557,7 +8569,6 @@ fn dispatch_inner(
                         &url_path,
                         scope,
                         None,
-                        &root,
                         local_port,
                         &server_name,
                         local_ip,
@@ -8777,7 +8788,6 @@ fn dispatch_inner(
                     &url_path,
                     &scope,
                     None,
-                    &root,
                     local_port,
                     &server_name,
                     local_ip,
@@ -9237,7 +9247,6 @@ fn dispatch_inner(
                         &url_path,
                         &scope,
                         None,
-                        &root,
                         local_port,
                         &server_name,
                         local_ip,
@@ -9866,7 +9875,6 @@ fn run_fastcgi_with_public_url(
         public_url_path,
         scope,
         Some(&proxy_identity),
-        mapping_root,
         local_port,
         server_name,
         local_ip,
@@ -13299,7 +13307,6 @@ mod tests {
             "/bad/file.txt",
             &scope,
             None,
-            &map_root,
             80,
             "localhost",
             "127.0.0.1",

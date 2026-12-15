@@ -13,11 +13,35 @@ criteria = "safe-to-deploy"
 version = "0.12.1"
 notes = "Reviewed generated Linux UAPI bindings and architecture selection used by rustix; no runtime initialization, external process execution, or network-capable build logic."
 
+[[audits.pin-project-lite]]
+who = "httpd-rs project dependency review <noreply@github.com>"
+criteria = "safe-to-deploy"
+delta = "0.2.17 -> 0.2.19"
+notes = "Reviewed the complete published-source delta and its generated unsafe projection/drop paths. The crates.io archive SHA-256 f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe matches the lockfile and every shipped source, test, documentation, and license file matches upstream tag v0.2.19 at commit 84b4841c36fc562b54b8c4be8f31d741cf20dc83. The release has no build script, runtime dependencies, binaries, proc macro, filesystem, process, or network capability. The code changes tighten declarative-macro validation for PinnedDrop, project_replace, Drop, and !Unpin; upstream's ordinary, compile-fail, and expansion tests pass, and the Tokio/Tokio-util call sites used by httpd-rs compile successfully."
+
 [[audits.rustix]]
 who = "httpd-rs project dependency review <noreply@github.com>"
 criteria = "safe-to-deploy"
 version = "1.1.6"
 notes = "Reviewed the Linux event/fs/net feature surface used by httpd-rs, syscall wrapper boundaries, cfg selection, and build.rs compiler probes; build code invokes only Cargo-selected rustc and performs no network access."
+
+[[audits.serde]]
+who = "httpd-rs project dependency review <noreply@github.com>"
+criteria = "safe-to-run"
+delta = "1.0.229 -> 1.0.230"
+notes = "Reviewed the complete source delta and published archive SHA-256 8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9 against the maintainer-signed v1.0.230 tag at commit 0233d417233589e5429d6235cacdb93d738d543a. The release raises the declared Rust floor from 1.56 to 1.71, removes obsolete compiler compatibility branches, and modernizes formatting syntax. Its existing build script retains only Cargo output generation and a Cargo-selected rustc version probe; the delta adds no unsafe code, dependency, process, filesystem, or network capability."
+
+[[audits.serde_core]]
+who = "httpd-rs project dependency review <noreply@github.com>"
+criteria = "safe-to-run"
+delta = "1.0.229 -> 1.0.230"
+notes = "Reviewed the complete source delta and published archive SHA-256 10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28 against the maintainer-signed v1.0.230 tag at commit 0233d417233589e5429d6235cacdb93d738d543a. The release aligns the Rust floor at 1.71 and deletes obsolete target/compiler cfg emulation from build.rs and the corresponding source branches; no unsafe code or new build-time/runtime capability was added."
+
+[[audits.serde_derive]]
+who = "httpd-rs project dependency review <noreply@github.com>"
+criteria = "safe-to-run"
+delta = "1.0.229 -> 1.0.230"
+notes = "Reviewed the complete proc-macro source delta and published archive SHA-256 b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e against the maintainer-signed v1.0.230 tag at commit 0233d417233589e5429d6235cacdb93d738d543a. The executable change only removes automatically_derived from generated inherent remote helper impls; there is no build script, unsafe code, new dependency, or external capability."
 
 [[audits.smallvec]]
 who = "httpd-rs project dependency review <noreply@github.com>"

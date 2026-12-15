@@ -24,6 +24,10 @@ if ! command -v apache2 >/dev/null 2>&1; then
     echo "coverage: Apache is required for the configuration differential corpus" >&2
     exit 1
 fi
+if ! command -v nginx >/dev/null 2>&1; then
+    echo "coverage: nginx is required for the nginx differential corpus" >&2
+    exit 1
+fi
 
 rm -rf "$COVERAGE_TARGET_DIR" "$PROFILE_DIR"
 mkdir -p "$PROFILE_DIR"
@@ -83,6 +87,11 @@ HTTPD_RS="$COVERAGE_TARGET_DIR/release/httpd-rs" \
 LLVM_PROFILE_FILE="$PROFILE_DIR/httpd-rs-%p-%m%c.profraw" \
 PYTHONDONTWRITEBYTECODE=1 \
     python3 tests/adversarial_regressions.py
+
+HTTPD_RS_BIN="$COVERAGE_TARGET_DIR/release/httpd-rs" \
+LLVM_PROFILE_FILE="$PROFILE_DIR/httpd-rs-%p-%m%c.profraw" \
+PYTHONDONTWRITEBYTECODE=1 \
+    python3 tests/nginx_differential.py
 
 # The post-processor groups raw profiles by exact binary build id before
 # exporting LCOV. This avoids Rust symbol collisions between the release
