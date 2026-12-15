@@ -17,19 +17,19 @@ one of the nine tracked vulnerability families.
 
 ## Whole-history contribution
 
-The index contains 145 confirmed findings and 17,332.0 adjusted points over 19.626 search-hours, for 883.12 adjusted points/hour.
+The index contains 146 confirmed findings and 17,432.0 adjusted points over 20.065 search-hours, for 868.78 adjusted points/hour.
 
 | Primary family | Confirmed | Findings/all h | Raw points | Adjusted points | Share | Adjusted points/all h |
 |---|---:|---:|---:|---:|---:|---:|
-| `code_execution` | 43 | 2.19 | 36,700.0 | 8,162.5 | 47.1% | **415.91** |
-| `denial_of_service` | 34 | 1.73 | 10,681.0 | 5,566.0 | 32.1% | **283.61** |
-| `information_disclosure` | 27 | 1.38 | 9,513.0 | 2,744.5 | 15.8% | **139.84** |
-| `authority_bypass` | 20 | 1.02 | 1,640.0 | 662.5 | 3.8% | **33.76** |
-| `server_request_abuse` | 3 | 0.15 | 300.0 | 100.0 | 0.6% | **5.10** |
-| `integrity_violation` | 10 | 0.51 | 190.0 | 70.0 | 0.4% | **3.57** |
-| `unclassified` | 7 | 0.36 | 43.0 | 21.5 | 0.1% | **1.10** |
+| `code_execution` | 43 | 2.14 | 36,700.0 | 8,162.5 | 46.8% | **406.80** |
+| `denial_of_service` | 34 | 1.69 | 10,681.0 | 5,566.0 | 31.9% | **277.40** |
+| `information_disclosure` | 27 | 1.35 | 9,513.0 | 2,744.5 | 15.7% | **136.78** |
+| `authority_bypass` | 20 | 1.00 | 1,640.0 | 662.5 | 3.8% | **33.02** |
+| `server_request_abuse` | 3 | 0.15 | 300.0 | 100.0 | 0.6% | **4.98** |
+| `cryptographic_trust_failure` | 1 | 0.05 | 100.0 | 100.0 | 0.6% | **4.98** |
+| `integrity_violation` | 10 | 0.50 | 190.0 | 70.0 | 0.4% | **3.49** |
+| `unclassified` | 7 | 0.35 | 43.0 | 21.5 | 0.1% | **1.07** |
 | `protocol_confusion` | 1 | 0.05 | 10.0 | 5.0 | 0.0% | **0.25** |
-| `cryptographic_trust_failure` | 0 | 0.00 | 0.0 | 0.0 | 0.0% | **0.00** |
 | `memory_safety` | 0 | 0.00 | 0.0 | 0.0 | 0.0% | **0.00** |
 
 ## Severity distribution
@@ -41,10 +41,10 @@ The index contains 145 confirmed findings and 17,332.0 adjusted points over 19.6
 | `information_disclosure` | 0 | 8 | 15 | 1 | 3 |
 | `authority_bypass` | 0 | 0 | 16 | 4 | 0 |
 | `server_request_abuse` | 0 | 0 | 3 | 0 | 0 |
+| `cryptographic_trust_failure` | 0 | 0 | 1 | 0 | 0 |
 | `integrity_violation` | 0 | 0 | 1 | 9 | 0 |
 | `unclassified` | 0 | 0 | 0 | 4 | 3 |
 | `protocol_confusion` | 0 | 0 | 0 | 1 | 0 |
-| `cryptographic_trust_failure` | 0 | 0 | 0 | 0 | 0 |
 | `memory_safety` | 0 | 0 | 0 | 0 | 0 |
 
 ## Dedicated-search context
@@ -61,10 +61,10 @@ index does not support a family-specific efficiency estimate.
 | `information_disclosure` | 1 | 0.355 | 1 | 50.0 | 140.73 |
 | `authority_bypass` | 0 | 0.000 | 0 | 0.0 | — |
 | `server_request_abuse` | 0 | 0.000 | 0 | 0.0 | — |
+| `cryptographic_trust_failure` | 0 | 0.000 | 0 | 0.0 | — |
 | `integrity_violation` | 0 | 0.000 | 0 | 0.0 | — |
 | `unclassified` | 0 | 0.000 | 0 | 0.0 | — |
 | `protocol_confusion` | 0 | 0.000 | 0 | 0.0 | — |
-| `cryptographic_trust_failure` | 0 | 0.000 | 0 | 0.0 | — |
 | `memory_safety` | 0 | 0.000 | 0 | 0.0 | — |
 
 ## Chronological family yield
@@ -74,14 +74,14 @@ last may be shorter). Values are adjusted points divided by that block's
 hours and sum to the total column. Campaign focus changed over time, so
 this table describes workload history rather than controlled convergence.
 
-| Searches | Hours | `code_execution` | `authority_bypass` | `information_disclosure` | `integrity_violation` | `server_request_abuse` | `protocol_confusion` | `denial_of_service` | `unclassified` | Total |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| S01–S10 | 1.714 | 466.64 | 243.53 | 1,050.53 | 35.00 | 43.75 | 2.92 | 11.67 | 0.00 | **1,854.04** |
-| S11–S20 | 4.038 | 1,427.08 | 24.76 | 165.31 | 2.48 | 6.19 | 0.00 | 1.24 | 0.00 | **1,627.05** |
-| S21–S30 | 3.743 | 400.77 | 36.07 | 0.00 | 0.00 | 0.00 | 0.00 | 86.83 | 4.27 | **527.95** |
-| S31–S40 | 5.116 | 0.00 | 0.00 | 24.43 | 0.00 | 0.00 | 0.00 | 783.78 | 0.00 | **808.22** |
-| S41–S50 | 4.892 | 20.44 | 2.04 | 30.86 | 0.00 | 0.00 | 0.00 | 246.31 | 1.12 | **300.78** |
-| S51–S51 | 0.122 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 8.18 | 0.00 | **8.18** |
+| Searches | Hours | `code_execution` | `authority_bypass` | `information_disclosure` | `integrity_violation` | `server_request_abuse` | `protocol_confusion` | `cryptographic_trust_failure` | `denial_of_service` | `unclassified` | Total |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| S01–S10 | 1.714 | 466.64 | 243.53 | 1,050.53 | 35.00 | 43.75 | 2.92 | 0.00 | 11.67 | 0.00 | **1,854.04** |
+| S11–S20 | 4.038 | 1,427.08 | 24.76 | 165.31 | 2.48 | 6.19 | 0.00 | 0.00 | 1.24 | 0.00 | **1,627.05** |
+| S21–S30 | 3.743 | 400.77 | 36.07 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 86.83 | 4.27 | **527.95** |
+| S31–S40 | 5.116 | 0.00 | 0.00 | 24.43 | 0.00 | 0.00 | 0.00 | 0.00 | 783.78 | 0.00 | **808.22** |
+| S41–S50 | 4.892 | 20.44 | 2.04 | 30.86 | 0.00 | 0.00 | 0.00 | 0.00 | 246.31 | 1.12 | **300.78** |
+| S51–S52 | 0.561 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 178.13 | 1.78 | 0.00 | **179.91** |
 
 ## Reproduce
 

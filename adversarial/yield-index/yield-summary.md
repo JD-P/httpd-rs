@@ -35,11 +35,11 @@ number but not the trend.
 
 | Search hours | Searches | Confirmed findings | Findings/hour | Raw impact points | Composition-adjusted points | Adversarial yield |
 |---:|---:|---:|---:|---:|---:|---:|
-| 19.626 | 51 | 145 | 7.39 | 59077.0 | 17332.0 | **883.12** |
+| 20.065 | 52 | 146 | 7.28 | 59177.0 | 17432.0 | **868.78** |
 
-Impact tiers: critical 53, high 58, medium 27, low 7.
+Impact tiers: critical 53, high 59, medium 27, low 7.
 
-Recovered unintended-behavior counts: 1 behaviors: 6 findings, 2 behaviors: 79 findings, 3 behaviors: 37 findings, 4 behaviors: 23 findings.
+Recovered unintended-behavior counts: 1 behaviors: 7 findings, 2 behaviors: 79 findings, 3 behaviors: 37 findings, 4 behaviors: 23 findings.
 
 ## Trend graphs
 
@@ -51,17 +51,17 @@ a controlled estimate of vulnerabilities remaining.
 ```mermaid
 xychart-beta
     title "Confirmed findings per search-hour"
-    x-axis ["S01-S10", "S11-S20", "S21-S30", "S31-S40", "S41-S50", "S51-S51"]
+    x-axis ["S01-S10", "S11-S20", "S21-S30", "S31-S40", "S41-S50", "S51-S52"]
     y-axis "Findings/hour" 0 --> 30
-    line [25.67, 10.40, 6.95, 3.71, 2.66, 8.18]
+    line [25.67, 10.40, 6.95, 3.71, 2.66, 3.56]
 ```
 
 ```mermaid
 xychart-beta
     title "Severity/composition-adjusted yield per search-hour"
-    x-axis ["S01-S10", "S11-S20", "S21-S30", "S31-S40", "S41-S50", "S51-S51"]
+    x-axis ["S01-S10", "S11-S20", "S21-S30", "S31-S40", "S41-S50", "S51-S52"]
     y-axis "Adjusted points/hour" 0 --> 2000
-    line [1854.04, 1627.05, 527.95, 808.22, 300.78, 8.18]
+    line [1854.04, 1627.05, 527.95, 808.22, 300.78, 179.91]
 ```
 
 ### Contribution by primary family
@@ -71,14 +71,15 @@ convergence because the time was not allocated uniformly across families.
 
 | Primary family | Confirmed findings | Adjusted points | Share of points | Points per whole-history hour |
 |---|---:|---:|---:|---:|
-| `authority_bypass` | 20 | 662.5 | 3.8% | 33.76 |
-| `code_execution` | 43 | 8162.5 | 47.1% | 415.91 |
-| `denial_of_service` | 34 | 5566.0 | 32.1% | 283.61 |
-| `information_disclosure` | 27 | 2744.5 | 15.8% | 139.84 |
-| `integrity_violation` | 10 | 70.0 | 0.4% | 3.57 |
+| `authority_bypass` | 20 | 662.5 | 3.8% | 33.02 |
+| `code_execution` | 43 | 8162.5 | 46.8% | 406.80 |
+| `cryptographic_trust_failure` | 1 | 100.0 | 0.6% | 4.98 |
+| `denial_of_service` | 34 | 5566.0 | 31.9% | 277.40 |
+| `information_disclosure` | 27 | 2744.5 | 15.7% | 136.78 |
+| `integrity_violation` | 10 | 70.0 | 0.4% | 3.49 |
 | `protocol_confusion` | 1 | 5.0 | 0.0% | 0.25 |
-| `server_request_abuse` | 3 | 100.0 | 0.6% | 5.10 |
-| `unclassified` | 7 | 21.5 | 0.1% | 1.10 |
+| `server_request_abuse` | 3 | 100.0 | 0.6% | 4.98 |
+| `unclassified` | 7 | 21.5 | 0.1% | 1.07 |
 
 The detailed Matplotlib family graph, severity table, dedicated-search
 context and chronological family table are in `yield-by-family.md`.
@@ -133,7 +134,7 @@ composition rule.
 ## Cross-family workload history
 
 For completeness, this is the combined yield in fixed groups of ten
-chronological searches (the last has 1). It describes what the review
+chronological searches (the last has 2). It describes what the review
 process found over time, but **must not be read as a convergence series**
 because the campaign changed families.
 
@@ -144,7 +145,7 @@ because the campaign changed families.
 | S21–S30 | 3.743 | 26 | 6.95 | 6 | 13 | 5 | 2 | 1976.0 | 527.95 |
 | S31–S40 | 5.116 | 19 | 3.71 | 8 | 9 | 2 | 0 | 4135.0 | 808.22 |
 | S41–S50 | 4.892 | 13 | 2.66 | 1 | 7 | 3 | 2 | 1471.5 | 300.78 |
-| S51–S51 | 0.122 | 1 | 8.18 | 0 | 0 | 0 | 1 | 1.0 | 8.18 |
+| S51–S52 | 0.561 | 2 | 3.56 | 0 | 1 | 0 | 1 | 101.0 | 179.91 |
 
 ## Interpretation and limits
 

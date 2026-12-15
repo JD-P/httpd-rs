@@ -7,50 +7,50 @@ prevents re-deriving them from scratch.
 
 ## Current adversarial-yield snapshot
 
-The recovered index currently covers reviews through **Pass 44**: 51 logical
-searches, 19.626 active search-hours and 145 unique confirmed findings. Those
-findings contribute 17,332.0 severity/composition-adjusted points, or **883.12
+The recovered index currently covers reviews through **Pass 45**: 52 logical
+searches, 20.065 active search-hours and 146 unique confirmed findings. Those
+findings contribute 17,432.0 severity/composition-adjusted points, or **868.78
 adjusted points per search-hour** over the complete historical workload.
 
 ![Adversarial yield by primary vulnerability family](yield-index/yield-by-family.png)
 
 The whole-history score decomposes by primary outcome family as follows. The
 denominator is all recorded search time, so these values add to the overall
-883.12 points/hour. They measure contribution to observed historical yield,
+868.78 points/hour. They measure contribution to observed historical yield,
 not the efficiency of a dedicated search for that family.
 
 | Primary family | Confirmed findings | Adjusted points | Share | Adjusted points/all search-hours |
 |---|---:|---:|---:|---:|
-| `code_execution` | 43 | 8,162.5 | 47.1% | 415.91 |
-| `denial_of_service` | 34 | 5,566.0 | 32.1% | 283.61 |
-| `information_disclosure` | 27 | 2,744.5 | 15.8% | 139.84 |
-| `authority_bypass` | 20 | 662.5 | 3.8% | 33.76 |
-| `server_request_abuse` | 3 | 100.0 | 0.6% | 5.10 |
-| `integrity_violation` | 10 | 70.0 | 0.4% | 3.57 |
+| `code_execution` | 43 | 8,162.5 | 46.8% | 406.80 |
+| `denial_of_service` | 34 | 5,566.0 | 31.9% | 277.40 |
+| `information_disclosure` | 27 | 2,744.5 | 15.7% | 136.78 |
+| `authority_bypass` | 20 | 662.5 | 3.8% | 33.02 |
+| `server_request_abuse` | 3 | 100.0 | 0.6% | 4.98 |
+| `cryptographic_trust_failure` | 1 | 100.0 | 0.6% | 4.98 |
+| `integrity_violation` | 10 | 70.0 | 0.4% | 3.49 |
 | `protocol_confusion` | 1 | 5.0 | less than 0.1% | 0.25 |
-| `cryptographic_trust_failure` | 0 | 0.0 | 0.0% | 0.00 |
 | `memory_safety` | 0 | 0.0 | 0.0% | 0.00 |
-| `unclassified` escape hatch | 7 | 21.5 | 0.1% | 1.10 |
+| `unclassified` escape hatch | 7 | 21.5 | 0.1% | 1.07 |
 
 Only the primary family enters these non-overlapping totals. Secondary
-families still describe complete exploit chains in `findings.jsonl`. Zero
-primary findings in cryptographic-trust or memory-safety do not prove that
-those bug classes are absent; neither family has received a dedicated search
-in the recovered index. `unclassified` is an escape hatch, not a tenth tracked
-family.
+families still describe complete exploit chains in `findings.jsonl`. The
+remaining zero in memory safety does not prove that the bug class is absent.
+Neither memory safety nor cryptographic trust has received a dedicated family
+search in the recovered index; P45-A arose in a focused nginx-frontend search.
+`unclassified` is an escape hatch, not a tenth tracked family.
 
 ### Current trend
 
 For an equal-sized rolling comparison, the first ten searches (S01–S10)
 returned 25.67 confirmed findings/hour and 1,854.04 adjusted points/hour. The
-latest ten (S42–S51) returned 3.13 findings/hour and 342.00 adjusted
-points/hour. That is an **87.8% decline in finding frequency** and an **81.6%
+latest ten (S43–S52) returned 3.12 findings/hour and 380.26 adjusted
+points/hour. That is an **87.8% decline in finding frequency** and a **79.5%
 decline in severity/composition-adjusted yield**.
 
 The fixed non-overlapping S01–S10 versus S41–S50 blocks still show the earlier
-89.6% and 83.8% declines. S51 is currently a one-search trailing block, so its
-standalone rates (8.18 findings/hour and 8.18 adjusted points/hour) are too
-volatile to use as the headline comparison. More importantly, campaign focus
+89.6% and 83.8% declines. S51–S52 is currently a two-search trailing block, so
+its rates (3.56 findings/hour and 179.91 adjusted points/hour) are too volatile
+to use as the headline comparison. More importantly, campaign focus
 changed over time: the chronological graph is workload history, not a
 controlled estimate of vulnerabilities remaining. Within-family convergence
 and its composition-discount sensitivity are reported in
@@ -204,6 +204,7 @@ JSONL indexes.
 | `findings_p42.md`, `p42/` | Pass-42 PCRE2-wrapper resource finding and probes: PikeVM capture-state cache pools multiplied states by capture slots outside the declared dependency workspace bound |
 | `findings_p43.md`, `p43/` | Pass-43 outbound TLS resource finding, remediation and retained measurements: backend certificate multiplicity was priced as constant handshake work |
 | `findings_p44.md`, `p44/` | Pass-44 SSHA configured-input amplification finding, remediation and retained measurements: multi-megabyte salts were rehashed without an owned CPU-work bound |
+| `findings_p45.md`, `p45/` | Pass-45 nginx named-HTTPS upstream transport-downgrade finding, remediation and pinned stock-nginx loopback differential: scheme-bound lowering now preserves `https`; the retained wire oracle requires TLS/TLS for secure routes and cleartext/cleartext for controls |
 
 ## Pre-adversarial gate
 

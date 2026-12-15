@@ -380,6 +380,21 @@ def classify_declared(target: str, data: bytes, groups: dict[str, SemanticGroup]
         observe(groups, "body_limit_mode", byte(1) % 6)
         observe(groups, "expiry_mode", byte(2) % 6)
         observe(groups, "compression_mode", byte(3) % 2)
+        # Every input also drives the dedicated named-upstream transport
+        # projection. Keep these dimensions visible in the long-run census so
+        # parser coverage cannot be mistaken for scheme-preservation evidence.
+        observe(groups, "named_upstream_scheme", "http")
+        observe(groups, "named_upstream_scheme", "https")
+        observe(
+            groups,
+            "named_upstream_members",
+            "multiple" if byte(0) & 1 else "single",
+        )
+        observe(
+            groups,
+            "named_upstream_uri",
+            "present" if byte(1) & 1 else "absent",
+        )
         route_count = 3 + byte(9) % 8
         for index in range(route_count):
             observe(groups, "route_matcher", byte(10 + index * 2) % 8)
@@ -569,6 +584,9 @@ DECLARED_SPECS: dict[str, dict[str, set[str]]] = {
         "body_limit_mode": {str(i) for i in range(6)},
         "expiry_mode": {str(i) for i in range(6)},
         "compression_mode": {str(i) for i in range(2)},
+        "named_upstream_scheme": {"http", "https"},
+        "named_upstream_members": {"single", "multiple"},
+        "named_upstream_uri": {"absent", "present"},
         "route_matcher": {str(i) for i in range(8)},
         "route_action": {str(i) for i in range(8)},
     },

@@ -696,10 +696,39 @@ struct Lowerer {
     warnings: Vec<String>,
     errors: Vec<NginxError>,
     listeners: HashSet<String>,
-    upstreams: HashSet<String>,
+    upstreams: HashMap<String, NginxUpstreamIdentities>,
     claimed_nodes: HashSet<NginxNodeId>,
     refinement: httpd_rs_verified::NginxLoweringState,
     source: SourceAggregate,
+}
+
+/// nginx assigns the transport at the `proxy_pass` use site, while the
+/// source `upstream` block contains authority-only members.  The shared
+/// Apache-style balancer IR assigns transport to each member instead.  Give
+/// each nginx upstream two collision-free internal balancers so lowering can
+/// preserve that semantic distinction without exposing source names to a
+/// synthetic namespace.
+#[derive(Debug, Clone)]
+struct NginxUpstreamIdentities {
+    http: String,
+    https: String,
+}
+
+impl NginxUpstreamIdentities {
+    fn new(index: usize) -> Self {
+        Self {
+            http: format!("__httpd_rs_nginx_{index}_http"),
+            https: format!("__httpd_rs_nginx_{index}_https"),
+        }
+    }
+
+    fn for_tls(&self, tls: bool) -> &str {
+        if tls {
+            &self.https
+        } else {
+            &self.http
+        }
+    }
 }
 
 /// The only source-neutral operations the nginx frontend may emit. Keeping
@@ -773,7 +802,7 @@ fn lower(
         warnings: Vec::new(),
         errors: Vec::new(),
         listeners: HashSet::new(),
-        upstreams: HashSet::new(),
+        upstreams: HashMap::new(),
         claimed_nodes: HashSet::new(),
         refinement: httpd_rs_verified::nginx_lowering_start(total_nodes),
         source,
@@ -1291,20 +1320,19 @@ impl Lowerer {
             return;
         }
         let name = &node.args[0];
-        if !valid_symbol(name) || !self.upstreams.insert(name.clone()) {
+        if !valid_symbol(name) || self.upstreams.contains_key(name) {
             self.error(node, "invalid or duplicate upstream name");
             return;
         }
-        self.emit_section_start(node, "proxy".into(), vec![format!("balancer://{name}")]);
-        let mut member_count = 0usize;
+        let identities = NginxUpstreamIdentities::new(self.upstreams.len());
+        self.upstreams.insert(name.clone(), identities.clone());
+        let mut members = Vec::new();
         for child in node.children.as_deref().unwrap_or_default() {
             self.claim(child);
             match child.name.as_str() {
                 "server" if child.children.is_none() && child.args.len() == 1 => {
-                    let backend = normalize_upstream_backend(&child.args[0]);
-                    if crate::proxy::valid_http_backend(&backend) {
-                        member_count += 1;
-                        self.directive(child, "BalancerMember", vec![backend]);
+                    if let Some(backends) = nginx_upstream_member_backends(&child.args[0]) {
+                        members.push((child, backends));
                     } else {
                         self.error(child, "invalid literal upstream server authority");
                     }
@@ -1319,10 +1347,20 @@ impl Lowerer {
                 _ => self.unsupported(child),
             }
         }
-        if member_count == 0 {
+        if members.is_empty() {
             self.error(node, "upstream requires at least one valid server");
         }
-        self.emit_section_end(node);
+        for (identity, tls) in [(&identities.http, false), (&identities.https, true)] {
+            self.emit_section_start(node, "proxy".into(), vec![format!("balancer://{identity}")]);
+            for (child, (http, https)) in &members {
+                self.directive(
+                    child,
+                    "BalancerMember",
+                    vec![if tls { https.clone() } else { http.clone() }],
+                );
+            }
+            self.emit_section_end(node);
+        }
     }
 
     fn lower_map(&mut self, node: &Node) {
@@ -1864,7 +1902,7 @@ impl Lowerer {
             );
             return;
         }
-        let Some((authority, uri)) = proxy_pass_authority_and_uri(&backend) else {
+        let Some((tls, authority, uri)) = proxy_pass_authority_and_uri(&backend) else {
             self.error(
                 node,
                 "proxy_pass backend must be http:// or https:// with a literal authority",
@@ -1872,8 +1910,8 @@ impl Lowerer {
             return;
         };
         let has_uri = uri.is_some();
-        if self.upstreams.contains(authority) {
-            backend = format!("balancer://{authority}{}", uri.unwrap_or(""));
+        if let Some(upstream) = self.upstreams.get(authority) {
+            backend = format!("balancer://{}{}", upstream.for_tls(tls), uri.unwrap_or(""));
         }
         if route_is_regex && has_uri {
             self.error(
@@ -2284,17 +2322,21 @@ fn valid_server_name(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':'))
 }
 
-fn proxy_pass_authority_and_uri(value: &str) -> Option<(&str, Option<&str>)> {
-    let rest = value
-        .strip_prefix("http://")
-        .or_else(|| value.strip_prefix("https://"))?;
+fn proxy_pass_authority_and_uri(value: &str) -> Option<(bool, &str, Option<&str>)> {
+    let (tls, rest) = if let Some(rest) = value.strip_prefix("http://") {
+        (false, rest)
+    } else if let Some(rest) = value.strip_prefix("https://") {
+        (true, rest)
+    } else {
+        return None;
+    };
     let (authority, uri) = match rest.split_once('/') {
         Some((authority, _path)) => (authority, Some(&rest[authority.len()..])),
         None => (rest, None),
     };
     (!authority.is_empty()
         && uri.is_none_or(|uri| !uri.contains(['?', '#']) && !uri.contains("..")))
-    .then_some((authority, uri))
+    .then_some((tls, authority, uri))
 }
 
 fn valid_symbol(value: &str) -> bool {
@@ -2305,12 +2347,21 @@ fn valid_symbol(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
-fn normalize_upstream_backend(value: &str) -> String {
-    if value.starts_with("http://") || value.starts_with("https://") {
-        value.into()
-    } else {
-        format!("http://{value}")
+fn nginx_upstream_member_backends(value: &str) -> Option<(String, String)> {
+    // Stock nginx upstream members are authorities; the proxy_pass scheme
+    // selects their transport.  Accepting a scheme here would create two
+    // competing sources of truth and is therefore outside the finite subset.
+    if value.contains("://") {
+        return None;
     }
+    let http = format!("http://{value}");
+    let https = format!("https://{value}");
+    let authority_only =
+        proxy_pass_authority_and_uri(&http).is_some_and(|(_, _, uri)| uri.is_none());
+    (authority_only
+        && crate::proxy::valid_http_backend(&http)
+        && crate::proxy::valid_http_backend(&https))
+    .then_some((http, https))
 }
 
 fn nginx_size(value: &str) -> Result<u64, String> {
@@ -2660,10 +2711,27 @@ pub fn fuzz_nginx_frontend(data: &[u8]) {
     // configuration.  The selector grammar is deliberately byte-oriented so
     // every input, including non-UTF-8 input, reaches a valid nginx program.
     if let Ok(text) = std::str::from_utf8(data) {
-        fuzz_nginx_text(text, data, "raw-nginx.conf");
+        fuzz_nginx_text(text, data, "raw-nginx.conf", false);
     }
     let structured = structured_nginx_config(data);
-    fuzz_nginx_text(&structured, structured.as_bytes(), "structured-nginx.conf");
+    fuzz_nginx_text(
+        &structured,
+        structured.as_bytes(),
+        "structured-nginx.conf",
+        false,
+    );
+    // Keep one independent semantic oracle reachable for every fuzz input.
+    // The old target proved only that lowering was deterministic and refined
+    // its own model; both sides could therefore agree on erasing `https`.
+    // This projection puts both source schemes through the same named
+    // upstream and checks the concrete backend transport chosen by runtime.
+    let transport = structured_nginx_transport_config(data);
+    fuzz_nginx_text(
+        &transport,
+        transport.as_bytes(),
+        "structured-nginx-transport.conf",
+        true,
+    );
 }
 
 /// Exercise the filesystem/include topology which a flat byte target cannot
@@ -2775,7 +2843,7 @@ pub fn fuzz_nginx_include_tree(data: &[u8]) {
 }
 
 #[cfg(feature = "fuzzing")]
-fn fuzz_nginx_text(text: &str, bytes: &[u8], name: &str) {
+fn fuzz_nginx_text(text: &str, bytes: &[u8], name: &str, check_named_transports: bool) {
     if let Ok((nodes, certificate)) = Parser::new(text, Path::new(name), 0).parse() {
         let has_include = nodes_contain_include(&nodes);
         let source = SourceAggregate::document(certificate);
@@ -2810,6 +2878,9 @@ fn fuzz_nginx_text(text: &str, bytes: &[u8], name: &str) {
                 &HashMap::new(),
                 false,
             ) {
+                if check_named_transports {
+                    assert_named_upstream_transports(&config);
+                }
                 let request_paths = [
                     "/",
                     "/exact",
@@ -2858,6 +2929,56 @@ fn fuzz_nginx_text(text: &str, bytes: &[u8], name: &str) {
             }
         }
     }
+}
+
+#[cfg(feature = "fuzzing")]
+fn assert_named_upstream_transports(config: &crate::config::Config) {
+    let vhost = config
+        .select_vhost(None, 18080, Some("transport.fuzz.example"))
+        .expect("structured transport config must select its server");
+    for (path, scheme) in [
+        ("/__httpd_rs_fuzz_http/item", "http://"),
+        ("/__httpd_rs_fuzz_https/item", "https://"),
+    ] {
+        let scope = config.base_scope_with_route(Some(vhost), path);
+        // Two selections cover every member of the generated one/two-member
+        // group while also exercising the runtime selection boundary.
+        for _ in 0..2 {
+            let target = crate::proxy::match_target(config, &scope, path)
+                .expect("structured named-upstream route must select a backend");
+            assert!(
+                target.proxy_url.starts_with(scheme),
+                "nginx named-upstream transport mismatch: source route {path} requires {scheme}, concrete target was {}",
+                target.proxy_url
+            );
+        }
+    }
+}
+
+#[cfg(feature = "fuzzing")]
+fn structured_nginx_transport_config(data: &[u8]) -> String {
+    let second_member = if data.first().is_some_and(|byte| byte & 1 != 0) {
+        "server 127.0.0.1:19003;"
+    } else {
+        ""
+    };
+    let uri = if data.get(1).is_some_and(|byte| byte & 1 != 0) {
+        "/base/"
+    } else {
+        ""
+    };
+    format!(
+        "events {{ worker_connections 64; }}\n\
+         http {{\n\
+           upstream transport_app {{ server 127.0.0.1:19001; {second_member} }}\n\
+           server {{\n\
+             listen 127.0.0.1:18080;\n\
+             server_name transport.fuzz.example;\n\
+             location /__httpd_rs_fuzz_http/ {{ proxy_pass http://transport_app{uri}; }}\n\
+             location /__httpd_rs_fuzz_https/ {{ proxy_pass https://transport_app{uri}; }}\n\
+           }}\n\
+         }}\n"
+    )
 }
 
 #[cfg(feature = "fuzzing")]
@@ -3052,7 +3173,7 @@ mod tests {
             warnings: Vec::new(),
             errors: Vec::new(),
             listeners: HashSet::new(),
-            upstreams: HashSet::new(),
+            upstreams: HashMap::new(),
             claimed_nodes: HashSet::new(),
             refinement: httpd_rs_verified::nginx_lowering_start(2),
             source: SourceAggregate {
@@ -3884,10 +4005,14 @@ mod tests {
             &config,
             "events { worker_connections 64; }\n\
              http {\n\
-               upstream app { server 127.0.0.1:19001; }\n\
+               upstream app {\n\
+                 server 127.0.0.1:19001;\n\
+                 server 127.0.0.1:19002;\n\
+               }\n\
                server {\n\
                  listen 127.0.0.1:18084;\n\
                  location /api/ { proxy_pass http://app/base/; }\n\
+                 location /secure/ { proxy_pass https://app/base/; }\n\
                }\n\
              }\n",
         )
@@ -3903,13 +4028,57 @@ mod tests {
         )
         .unwrap_or_else(|errors| panic!("{errors:#?}"));
         let vhost = cfg.select_vhost(None, 18084, None).unwrap();
-        let scope = cfg.base_scope_with_route(Some(vhost), "/api/item");
-        assert_eq!(
-            scope.proxy_policy.proxy_passes[0].backend,
-            "balancer://app/base/"
-        );
-        let target = crate::proxy::match_target(&cfg, &scope, "/api/item").unwrap();
-        assert_eq!(target.proxy_url, "http://127.0.0.1:19001/base/item");
+        let plain_scope = cfg.base_scope_with_route(Some(vhost), "/api/item");
+        let secure_scope = cfg.base_scope_with_route(Some(vhost), "/secure/item");
+        let plain_backend = &plain_scope.proxy_policy.proxy_passes[0].backend;
+        let secure_backend = &secure_scope.proxy_policy.proxy_passes[0].backend;
+        assert!(plain_backend.starts_with("balancer://__httpd_rs_nginx_"));
+        assert!(secure_backend.starts_with("balancer://__httpd_rs_nginx_"));
+        assert_ne!(plain_backend, secure_backend);
+        let plain = crate::proxy::match_target(&cfg, &plain_scope, "/api/item").unwrap();
+        let secure = crate::proxy::match_target(&cfg, &secure_scope, "/secure/item").unwrap();
+        assert_eq!(plain.proxy_url, "http://127.0.0.1:19001/base/item");
+        assert_eq!(secure.proxy_url, "https://127.0.0.1:19001/base/item");
+        assert_eq!(cfg.balancers.len(), 2);
+        assert_eq!(cfg.balancers[0].members.len(), 2);
+        assert_eq!(cfg.balancers[1].members.len(), 2);
+        assert!(cfg.balancers[0]
+            .members
+            .iter()
+            .all(|member| member.url.starts_with("http://")));
+        assert!(cfg.balancers[1]
+            .members
+            .iter()
+            .all(|member| member.url.starts_with("https://")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nginx_upstream_members_are_authorities_not_urls() {
+        let dir = tempdir("upstream-authority");
+        let config = dir.join("nginx.conf");
+        std::fs::write(
+            &config,
+            "events { worker_connections 64; }\n\
+             http {\n\
+               upstream app { server https://127.0.0.1:19001; }\n\
+               server { listen 127.0.0.1:18084; location / { proxy_pass https://app; } }\n\
+             }\n",
+        )
+        .unwrap();
+        let empty = std::collections::HashMap::new();
+        let errors = crate::config::Config::load_format(
+            crate::config_ir::ConfigFormat::Nginx,
+            &config,
+            &dir,
+            &empty,
+            &empty,
+            false,
+        )
+        .unwrap_err();
+        assert!(errors
+            .iter()
+            .any(|error| error.msg.contains("upstream server authority")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

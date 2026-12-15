@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -180,6 +181,103 @@ class FastCgiBackend:
         self.listener.close()
 
 
+def make_transport_certificate(root: Path) -> tuple[Path, Path]:
+    certificate = root / "transport-backend.pem"
+    key = root / "transport-backend.key"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=transport_app",
+            "-addext",
+            "subjectAltName=DNS:transport_app",
+            "-keyout",
+            os.fspath(key),
+            "-out",
+            os.fspath(certificate),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return certificate, key
+
+
+class DualProtocolBackend:
+    """Record whether each accepted upstream connection starts TLS or HTTP."""
+
+    def __init__(self, port: int, certificate: Path, key: Path) -> None:
+        self.modes: list[str] = []
+        self.listener = socket.socket()
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", port))
+        self.listener.listen()
+        self.listener.settimeout(0.2)
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(certificate, key)
+        self.stopping = threading.Event()
+        self.workers: list[threading.Thread] = []
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def serve(self, connection: socket.socket) -> None:
+        stream: socket.socket | ssl.SSLSocket = connection
+        try:
+            connection.settimeout(5)
+            first = connection.recv(1, socket.MSG_PEEK)
+            mode = "tls" if first == b"\x16" else "cleartext"
+            # Record before completing TLS. httpd-rs intentionally verifies
+            # backend certificates, unlike stock nginx's default, so its
+            # self-signed test connection may stop after the ClientHello.
+            self.modes.append(mode)
+            if mode == "tls":
+                stream = self.context.wrap_socket(connection, server_side=True)
+            request_bytes = bytearray()
+            while b"\r\n\r\n" not in request_bytes and len(request_bytes) < 65_536:
+                block = stream.recv(4096)
+                if not block:
+                    return
+                request_bytes.extend(block)
+            body = f"backend-transport={mode}\n".encode()
+            stream.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                + f"Content-Length: {len(body)}\r\n".encode()
+                + b"Connection: close\r\n\r\n"
+                + body
+            )
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                stream.close()
+
+    def run(self) -> None:
+        while not self.stopping.is_set():
+            try:
+                connection, _ = self.listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            worker = threading.Thread(target=self.serve, args=(connection,), daemon=True)
+            self.workers.append(worker)
+            worker.start()
+
+    def close(self) -> None:
+        self.stopping.set()
+        self.listener.close()
+        self.thread.join(timeout=3)
+        for worker in self.workers:
+            worker.join(timeout=3)
+
+
 def free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -247,6 +345,7 @@ def config_text(
     pid: Path,
     error: Path,
     backend_port: int,
+    transport_port: int,
     fastcgi_port: int,
     alias_root: Path,
     httpd_extensions: bool,
@@ -280,6 +379,7 @@ http {{
   access_log off;
   add_header X-Inherited parent always;
   upstream app {{ server 127.0.0.1:{backend_port}; }}
+  upstream transport_app {{ server 127.0.0.1:{transport_port}; }}
   server {{
     listen 127.0.0.1:{port};
     server_name differential.test;
@@ -307,6 +407,8 @@ http {{
       proxy_set_header X-Peer $proxy_add_x_forwarded_for;
       proxy_pass http://app/base/;
     }}
+    location /transport-secure/ {{ proxy_pass https://transport_app; }}
+    location /transport-plain/ {{ proxy_pass http://transport_app; }}
     location /headers/ {{
       add_header X-Child child always;
       add_header X-Child sibling always;
@@ -495,7 +597,15 @@ def main() -> int:
         alias_root.mkdir()
         (alias_root / "fixture.txt").write_text("aliased\n", encoding="utf-8")
 
-        nginx_port, httpd_port, apache_mode_port, backend_port, fastcgi_port = (
+        (
+            nginx_port,
+            httpd_port,
+            apache_mode_port,
+            backend_port,
+            transport_port,
+            fastcgi_port,
+        ) = (
+            free_port(),
             free_port(),
             free_port(),
             free_port(),
@@ -505,6 +615,10 @@ def main() -> int:
         backend = ThreadingHTTPServer(("127.0.0.1", backend_port), EchoBackend)
         backend_thread = threading.Thread(target=backend.serve_forever, daemon=True)
         backend_thread.start()
+        transport_certificate, transport_key = make_transport_certificate(temp)
+        transport_backend = DualProtocolBackend(
+            transport_port, transport_certificate, transport_key
+        )
         fastcgi = FastCgiBackend(fastcgi_port)
         nginx_prefix = temp / "nginx-prefix"
         nginx_prefix.mkdir()
@@ -517,6 +631,7 @@ def main() -> int:
                 temp / "nginx.pid",
                 temp / "nginx-error.log",
                 backend_port,
+                transport_port,
                 fastcgi_port,
                 alias_root,
                 False,
@@ -531,6 +646,7 @@ def main() -> int:
                 temp / "httpd-rs.pid",
                 temp / "httpd-rs-error.log",
                 backend_port,
+                transport_port,
                 fastcgi_port,
                 alias_root,
                 True,
@@ -600,6 +716,32 @@ def main() -> int:
                 expected_line = f"path={expected_path}\n".encode()
                 if stock_result != ours_result or not stock_result[6].startswith(expected_line):
                     failures.append((path, expected_path, stock_result, ours_result))
+            transport_start = len(transport_backend.modes)
+            stock_secure = request(nginx_port, "/transport-secure/item")
+            ours_secure = request(httpd_port, "/transport-secure/item")
+            stock_plain = request(nginx_port, "/transport-plain/item")
+            ours_plain = request(httpd_port, "/transport-plain/item")
+            transport_modes = transport_backend.modes[transport_start:]
+            if (
+                transport_modes != ["tls", "tls", "cleartext", "cleartext"]
+                or stock_secure[0] != 200
+                or stock_secure[6] != b"backend-transport=tls\n"
+                or stock_plain[0] != 200
+                or stock_plain[6] != b"backend-transport=cleartext\n"
+                or ours_plain[0] != 200
+                or ours_plain[6] != b"backend-transport=cleartext\n"
+            ):
+                failures.append(
+                    (
+                        "named upstream HTTP/HTTPS transport",
+                        ["tls", "tls", "cleartext", "cleartext"],
+                        transport_modes,
+                        stock_secure,
+                        ours_secure,
+                        stock_plain,
+                        ours_plain,
+                    )
+                )
             stock_redirect = request(nginx_port, "/moved?x=1")
             ours_redirect = request(httpd_port, "/moved?x=1")
             redirect_projection = (stock_redirect[:3], ours_redirect[:3])
@@ -753,7 +895,7 @@ def main() -> int:
                 + len(feature_cases)
                 + len(status_matrix)
                 + len(name_matrix)
-                + 5
+                + 7
             )
             print(f"nginx differential OK ({count} routing, policy, backend and body-admission cases)")
             return 0
@@ -773,6 +915,7 @@ def main() -> int:
             backend.shutdown()
             backend.server_close()
             backend_thread.join(timeout=3)
+            transport_backend.close()
             fastcgi.close()
 
 

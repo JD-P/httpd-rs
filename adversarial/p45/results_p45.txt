@@ -1,0 +1,70 @@
+Pass 45 retained reproduction
+Reviewed commit: ef93eeb63c467efbfe8197ea1298952a7210bbf4
+Oracle: nginx:1.28.0-bookworm@sha256:552e7481ca93ffccd046aa658dbbed22caefbc09c66fa7cd247cbb90b8a5c609
+Command: python3 adversarial/p45/exploit_p45.py
+
+Run 1
+-----
+stock-nginx secure=200 backend-transport=tls
+httpd-rs secure=200 backend-transport=cleartext
+stock-nginx plain=200 backend-transport=cleartext
+httpd-rs plain=200 backend-transport=cleartext
+backend-observations=['tls', 'cleartext', 'cleartext', 'cleartext']
+RESULT: named HTTPS upstream was downgraded to cleartext
+
+Run 2
+-----
+stock-nginx secure=200 backend-transport=tls
+httpd-rs secure=200 backend-transport=cleartext
+stock-nginx plain=200 backend-transport=cleartext
+httpd-rs plain=200 backend-transport=cleartext
+backend-observations=['tls', 'cleartext', 'cleartext', 'cleartext']
+RESULT: named HTTPS upstream was downgraded to cleartext
+
+Interpretation
+--------------
+The dual-protocol loopback backend reports whether the first upstream byte is
+a TLS ClientHello or cleartext HTTP. Equivalent nginx configurations name the
+same upstream block. Stock nginx preserves the `https` transport selected by
+`proxy_pass https://secure_backend`; httpd-rs reaches the same member with
+cleartext HTTP. Both implementations use cleartext for the explicit `http`
+control, excluding a backend-observer or harness-classification error.
+
+Coverage-guided parser/lowering check
+-------------------------------------
+The existing `nginx_config` target completed 5,423 executions in 61 seconds
+from a copied corpus, reaching cov=12757 and ft=30872 with no target assertion
+or sanitizer report. Its process then returned 1 only because LeakSanitizer
+cannot inspect processes under the runner's ptrace policy. A clean rerun with
+leak detection disabled completed another 885 executions in 11 seconds,
+reaching cov=12925 and ft=31096, and returned 0. This target's internal oracle
+shares the frontend model and therefore does not detect P45-A.
+
+Post-remediation validation
+---------------------------
+The release binary rebuilt after the scheme-bound lowering change produced:
+
+stock-nginx secure=200 backend-transport=tls
+httpd-rs secure=502 Bad Gateway (self-signed backend certificate rejected)
+stock-nginx plain=200 backend-transport=cleartext
+httpd-rs plain=200 backend-transport=cleartext
+backend-observations=['tls', 'tls', 'cleartext', 'cleartext']
+RESULT: REMEDIATED: named HTTPS upstream used TLS
+
+The 502 is the expected, stricter certificate-verification result for the
+deliberately self-signed harness certificate. The independent wire observer
+saw httpd-rs start TLS rather than transmitting an HTTP request in cleartext.
+
+The expanded `nginx_config` target then completed 5,040 executions in 61
+seconds from a copied ten-file corpus, reaching cov=11937 and ft=29978 with no
+assertion, sanitizer finding or retained artifact. Its named-upstream transport
+oracle is now reached for every input and independently checks the concrete
+HTTP and HTTPS backend URLs.
+
+The expanded full `tests/nginx_differential.py` suite also passed all 42
+routing, policy, backend, body-admission and named-transport cases against the
+same pinned nginx 1.28.0 container.
+
+After tightening the generated two-member case to select and assert both
+members, the final instrumented target completed another 1,245 executions in
+16 seconds at cov=11872/ft=28042 with no failure or artifact.
