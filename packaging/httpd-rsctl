@@ -3,7 +3,7 @@ set -eu
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
-unset CDPATH ENV BASH_ENV
+unset CDPATH ENV BASH_ENV HTTPD_RS_DUMP_SOURCE_ROOT
 case "$0" in
     /usr/sbin/*)
         httpd_rsctl_common=/usr/lib/httpd-rs/control-common
@@ -190,6 +190,7 @@ normalize_and_validate_configuration() {
 }
 
 normalize_and_validate_configuration
+source_server_root=$server_root
 
 runtime_dir=${HTTPD_RS_RUNTIME_DIR:-/run/httpd-rs}
 httpd_rs_ensure_runtime_dir "$runtime_dir" \
@@ -323,6 +324,19 @@ case "$command" in
         # Preserve httpd-rs's native command-line interface.
         ;;
 esac
+
+# Certbot must edit the source configuration, not the root-controlled runtime
+# snapshot used to make Debian's enabled-config symlinks safe. The daemon maps
+# only its DUMP_INCLUDES display paths back to this already validated root.
+if [ "$snapshot_active" -eq 1 ]; then
+    for httpd_rsctl_argument in "$@"; do
+        if [ "$httpd_rsctl_argument" = DUMP_INCLUDES ]; then
+            HTTPD_RS_DUMP_SOURCE_ROOT=$source_server_root
+            export HTTPD_RS_DUMP_SOURCE_ROOT
+            break
+        fi
+    done
+fi
 
 if [ "$command" = foreground ]; then
     flock -u 9

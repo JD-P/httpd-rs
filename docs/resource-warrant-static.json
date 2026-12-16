@@ -20696,6 +20696,24 @@
         "glob_match_resource_admit",
         "bounded_expansion_append_admit"
       ],
+      "code": "config_files: Vec::new(),",
+      "effect": "heap-allocation",
+      "function": "fuzz_config",
+      "id": "86066f137900aaea3fe6",
+      "path": "crates/server/src/config.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "closed-input-grammar-bounds",
+      "closure_disposition": "proved-constant-bound",
+      "closure_evidence": "closed grammars, bounded input records and executable checked-arithmetic/iteration kernels give every accepted parse/compile operation a finite implementation ceiling; request-time regex/glob consumers additionally acquire their CPU and expansion budgets",
+      "closure_verification_targets": [
+        "configuration_payload_refinement",
+        "pcre2_grammar_refinement",
+        "glob_match_resource_admit",
+        "bounded_expansion_append_admit"
+      ],
       "code": "instructions: Vec::new().into_boxed_slice(),",
       "effect": "heap-allocation",
       "function": "fuzz_config",
@@ -21366,6 +21384,24 @@
         "glob_match_resource_admit",
         "bounded_expansion_append_admit"
       ],
+      "code": "config_files: Vec::new(),",
+      "effect": "heap-allocation",
+      "function": "load_mode",
+      "id": "867e2f2823e788871dc1",
+      "path": "crates/server/src/config.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "closed-input-grammar-bounds",
+      "closure_disposition": "proved-constant-bound",
+      "closure_evidence": "closed grammars, bounded input records and executable checked-arithmetic/iteration kernels give every accepted parse/compile operation a finite implementation ceiling; request-time regex/glob consumers additionally acquire their CPU and expansion budgets",
+      "closure_verification_targets": [
+        "configuration_payload_refinement",
+        "pcre2_grammar_refinement",
+        "glob_match_resource_admit",
+        "bounded_expansion_append_admit"
+      ],
       "code": "errors: Vec::new(),",
       "effect": "heap-allocation",
       "function": "load_mode",
@@ -21721,6 +21757,24 @@
       "effect": "heap-allocation",
       "function": "load_nginx_mode",
       "id": "b94eab8a78a5851a9816",
+      "path": "crates/server/src/config.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "closed-input-grammar-bounds",
+      "closure_disposition": "proved-constant-bound",
+      "closure_evidence": "closed grammars, bounded input records and executable checked-arithmetic/iteration kernels give every accepted parse/compile operation a finite implementation ceiling; request-time regex/glob consumers additionally acquire their CPU and expansion budgets",
+      "closure_verification_targets": [
+        "configuration_payload_refinement",
+        "pcre2_grammar_refinement",
+        "glob_match_resource_admit",
+        "bounded_expansion_append_admit"
+      ],
+      "code": "config_files: vec![path.to_path_buf()],",
+      "effect": "heap-allocation",
+      "function": "load_nginx_mode",
+      "id": "c48769ee38958b463eab",
       "path": "crates/server/src/config.rs",
       "status": "review-required"
     },
@@ -22557,24 +22611,6 @@
       "effect": "heap-allocation",
       "function": "new",
       "id": "a51c8db0c8410ef4e542",
-      "path": "crates/server/src/config.rs",
-      "status": "review-required"
-    },
-    {
-      "accounting_evidence": [],
-      "closure_contract": "closed-input-grammar-bounds",
-      "closure_disposition": "proved-constant-bound",
-      "closure_evidence": "closed grammars, bounded input records and executable checked-arithmetic/iteration kernels give every accepted parse/compile operation a finite implementation ceiling; request-time regex/glob consumers additionally acquire their CPU and expansion budgets",
-      "closure_verification_targets": [
-        "configuration_payload_refinement",
-        "pcre2_grammar_refinement",
-        "glob_match_resource_admit",
-        "bounded_expansion_append_admit"
-      ],
-      "code": "let config_defines: HashSet<String> = p.defines.keys().cloned().collect();",
-      "effect": "heap-allocation",
-      "function": "new",
-      "id": "a5893c7a05099d8f3e3b",
       "path": "crates/server/src/config.rs",
       "status": "review-required"
     },
@@ -47728,10 +47764,67 @@
         "service_identity_admit",
         "resource_shadow_budget_candidate"
       ],
+      "code": "for path in &cfg.config_files {",
+      "effect": "cpu-iteration",
+      "function": "main",
+      "id": "1938195c511ca8048f0b",
+      "path": "crates/server/src/main.rs",
+      "status": "accounted-context"
+    },
+    {
+      "accounting_evidence": [
+        "limit",
+        "admit"
+      ],
+      "closure_contract": "fixed-cardinality-administration",
+      "closure_disposition": "proved-constant-bound",
+      "closure_evidence": "administrative parsing is capped by fixed file/argument limits and status rendering iterates only the closed 21-slot/9-byte/3-physical enum sets",
+      "closure_verification_targets": [
+        "service_identity_admit",
+        "resource_shadow_budget_candidate"
+      ],
+      "code": "defines.sort_by(|left, right| left.0.cmp(right.0));",
+      "effect": "cpu-iteration",
+      "function": "main",
+      "id": "2394dfc8cdbf505e8a4f",
+      "path": "crates/server/src/main.rs",
+      "status": "accounted-context"
+    },
+    {
+      "accounting_evidence": [
+        "limit",
+        "admit"
+      ],
+      "closure_contract": "fixed-cardinality-administration",
+      "closure_disposition": "proved-constant-bound",
+      "closure_evidence": "administrative parsing is capped by fixed file/argument limits and status rendering iterates only the closed 21-slot/9-byte/3-physical enum sets",
+      "closure_verification_targets": [
+        "service_identity_admit",
+        "resource_shadow_budget_candidate"
+      ],
       "code": "loop {",
       "effect": "cpu-iteration",
       "function": "main",
       "id": "244e319793ba533164fd",
+      "path": "crates/server/src/main.rs",
+      "status": "accounted-context"
+    },
+    {
+      "accounting_evidence": [
+        "limit",
+        "admit"
+      ],
+      "closure_contract": "fixed-cardinality-administration",
+      "closure_disposition": "proved-constant-bound",
+      "closure_evidence": "administrative parsing is capped by fixed file/argument limits and status rendering iterates only the closed 21-slot/9-byte/3-physical enum sets",
+      "closure_verification_targets": [
+        "service_identity_admit",
+        "resource_shadow_budget_candidate"
+      ],
+      "code": "for vhost in &cfg.vhosts {",
+      "effect": "cpu-iteration",
+      "function": "main",
+      "id": "3e73f5b1148fb4b057e9",
       "path": "crates/server/src/main.rs",
       "status": "accounted-context"
     },
@@ -47823,6 +47916,25 @@
         "service_identity_admit",
         "resource_shadow_budget_candidate"
       ],
+      "code": "for (name, value) in defines {",
+      "effect": "cpu-iteration",
+      "function": "main",
+      "id": "84d169630fe5332e5c7c",
+      "path": "crates/server/src/main.rs",
+      "status": "accounted-context"
+    },
+    {
+      "accounting_evidence": [
+        "limit",
+        "admit"
+      ],
+      "closure_contract": "fixed-cardinality-administration",
+      "closure_disposition": "proved-constant-bound",
+      "closure_evidence": "administrative parsing is capped by fixed file/argument limits and status rendering iterates only the closed 21-slot/9-byte/3-physical enum sets",
+      "closure_verification_targets": [
+        "service_identity_admit",
+        "resource_shadow_budget_candidate"
+      ],
       "code": "for listener in &cfg.listeners {",
       "effect": "cpu-iteration",
       "function": "main",
@@ -47865,6 +47977,25 @@
       "effect": "cpu-iteration",
       "function": "main",
       "id": "d82ffbeb5e218b2582fa",
+      "path": "crates/server/src/main.rs",
+      "status": "accounted-context"
+    },
+    {
+      "accounting_evidence": [
+        "limit",
+        "admit"
+      ],
+      "closure_contract": "fixed-cardinality-administration",
+      "closure_disposition": "proved-constant-bound",
+      "closure_evidence": "administrative parsing is capped by fixed file/argument limits and status rendering iterates only the closed 21-slot/9-byte/3-physical enum sets",
+      "closure_verification_targets": [
+        "service_identity_admit",
+        "resource_shadow_budget_candidate"
+      ],
+      "code": "for module in &cfg.modules {",
+      "effect": "cpu-iteration",
+      "function": "main",
+      "id": "ddc0b9d8be130e1f0f2f",
       "path": "crates/server/src/main.rs",
       "status": "accounted-context"
     },
@@ -47996,6 +48127,22 @@
       "effect": "heap-allocation",
       "function": "main",
       "id": "daf9c3ad6afe506a3da8",
+      "path": "crates/server/src/main.rs",
+      "status": "review-required"
+    },
+    {
+      "accounting_evidence": [],
+      "closure_contract": "fixed-cardinality-administration",
+      "closure_disposition": "proved-constant-bound",
+      "closure_evidence": "administrative parsing is capped by fixed file/argument limits and status rendering iterates only the closed 21-slot/9-byte/3-physical enum sets",
+      "closure_verification_targets": [
+        "service_identity_admit",
+        "resource_shadow_budget_candidate"
+      ],
+      "code": "let mut defines: Vec<_> = cfg.config_defines.iter().collect();",
+      "effect": "heap-allocation",
+      "function": "main",
+      "id": "f783e4a6be6dd838fb20",
       "path": "crates/server/src/main.rs",
       "status": "review-required"
     },
@@ -75239,33 +75386,33 @@
       "status": "external-source-inventory"
     }
   ],
-  "source_sha256": "e0576e5fd78586dcf49805db75e3f580ca4dd2e6f92a427ac21baa2db4b880ff",
+  "source_sha256": "542c194cb155671a74e18b8426c44021711641142b002c2231b31a434d37fbff",
   "summary": {
     "by_closure_disposition": {
       "external-assumption": 409,
-      "proved-constant-bound": 1139,
+      "proved-constant-bound": 1147,
       "typed-lease": 2092
     },
     "by_effect": {
       "compression-regex-crypto": 78,
-      "cpu-iteration": 985,
+      "cpu-iteration": 990,
       "data-growth": 436,
       "filesystem": 152,
-      "heap-allocation": 1259,
+      "heap-allocation": 1262,
       "network": 37,
       "synchronization": 285,
       "task-process": 46,
       "unsafe-ffi-syscall": 362
     },
     "by_status": {
-      "accounted-context": 707,
+      "accounted-context": 712,
       "accounting-boundary": 63,
       "audited-gateway": 327,
       "external-source-inventory": 199,
       "local-bound-candidate": 15,
-      "review-required": 2329
+      "review-required": 2332
     },
-    "effect_sites": 3640,
+    "effect_sites": 3648,
     "files": 59,
     "unclassified_effect_sites": 0
   }

@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "httpd-rs"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64",
  "bcrypt",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "httpd-rs-os"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "rustix",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "httpd-rs-pcre2"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "httpd-rs-verified",
  "regex-automata",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "httpd-rs-verified"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "vstd",
 ]

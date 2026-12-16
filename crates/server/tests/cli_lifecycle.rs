@@ -315,13 +315,17 @@ fn cli_information_explain_and_startup_failures() {
     assert!(relative_result.status.success(), "{relative_result:?}");
 
     let display_config = root.join("display.conf");
+    let runtime_include = root.join("runtime-include.conf");
+    fs::write(&runtime_include, "Define INCLUDED from-include\n").unwrap();
     fs::write(
         &display_config,
         config_text(
             &root,
             port,
             &format!(
-                "LoadModule sample_module modules/sample.so\n\
+                "Define CERTBOT value\n\
+                 Include runtime-include.conf\n\
+                 LoadModule sample_module modules/sample.so\n\
                  <VirtualHost *:{port}>\n\
                  ServerName vhost.test\n\
                  DocumentRoot {}\n\
@@ -333,6 +337,40 @@ fn cli_information_explain_and_startup_failures() {
     .unwrap();
     assert!(output(&root, &display_config, &["-M"]).status.success());
     assert!(output(&root, &display_config, &["-S"]).status.success());
+
+    let modules = output(&root, &display_config, &["-t", "-D", "DUMP_MODULES"]);
+    assert!(modules.status.success(), "{modules:?}");
+    assert!(String::from_utf8_lossy(&modules.stdout).contains("sample_module (shared)"));
+
+    let defines = output(&root, &display_config, &["-t", "-D", "DUMP_RUN_CFG"]);
+    assert!(defines.status.success(), "{defines:?}");
+    let defines_stdout = String::from_utf8_lossy(&defines.stdout);
+    assert!(defines_stdout.contains("Define: CERTBOT=value"));
+    assert!(defines_stdout.contains("Define: INCLUDED=from-include"));
+    assert!(defines_stdout.contains("Define: DUMP_RUN_CFG"));
+
+    let includes = output(&root, &display_config, &["-t", "-D", "DUMP_INCLUDES"]);
+    assert!(includes.status.success(), "{includes:?}");
+    let includes_stdout = String::from_utf8_lossy(&includes.stdout);
+    assert!(includes_stdout.contains(&display_config.display().to_string()));
+    assert!(includes_stdout.contains(&runtime_include.display().to_string()));
+
+    let source_root = test_dir("information-source-map");
+    let source_include = source_root.join("runtime-include.conf");
+    fs::write(&source_include, "source counterpart\n").unwrap();
+    let mapped_includes = command(&root, &display_config)
+        .env("HTTPD_RS_DUMP_SOURCE_ROOT", &source_root)
+        .args(["-t", "-D", "DUMP_INCLUDES"])
+        .output()
+        .unwrap();
+    assert!(mapped_includes.status.success(), "{mapped_includes:?}");
+    let mapped_stdout = String::from_utf8_lossy(&mapped_includes.stdout);
+    assert!(mapped_stdout.contains(&format!("(*) {}", source_include.display())));
+    assert!(!mapped_stdout.contains(&source_root.join("display.conf").display().to_string()));
+
+    let vhosts = output(&root, &display_config, &["-t", "-D", "DUMP_VHOSTS"]);
+    assert!(vhosts.status.success(), "{vhosts:?}");
+    assert!(String::from_utf8_lossy(&vhosts.stdout).contains("vhost.test"));
 
     let tls_config = root.join("tls-failure.conf");
     fs::write(

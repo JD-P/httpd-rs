@@ -2036,7 +2036,7 @@ fn parse_block(
                         else {
                             unreachable!("sealed IfDefine condition")
                         };
-                        let active = cfg.config_defines.contains(candidate) != *negated;
+                        let active = cfg.config_defines.contains_key(candidate) != *negated;
                         if active {
                             parse_block(
                                 cfg,

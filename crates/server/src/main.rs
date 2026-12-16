@@ -1027,6 +1027,74 @@ fn main() {
         eprintln!("httpd-rs: {warning}"); // coverage:ignore-line
     }
 
+    // Certbot's Apache frontend obtains the fully expanded include, define,
+    // and module sets through these standard `apachectl -t -D` modes. When
+    // httpd-rs is the selected daemon its parser is the authority: invoking
+    // an inactive Apache parser here would reject valid directives whose DSO
+    // is not enabled there. `httpd-rsctl` supplies the original source root
+    // when it had to materialize Debian's symlinked configuration in /run.
+    if args.defines.contains_key("DUMP_MODULES") {
+        for module in &cfg.modules {
+            println!(" {module} (shared)");
+        }
+        return;
+    }
+    if args.defines.contains_key("DUMP_INCLUDES") {
+        println!("Included configuration files:");
+        let source_root = std::env::var_os("HTTPD_RS_DUMP_SOURCE_ROOT").map(PathBuf::from);
+        let mut emitted = 0usize;
+        for path in &cfg.config_files {
+            let (display, remapped) = source_root
+                .as_ref()
+                .and_then(|root| {
+                    path.strip_prefix(&cfg.server_root)
+                        .ok()
+                        .map(|relative| (root.join(relative), true))
+                })
+                .unwrap_or_else(|| (path.clone(), false));
+            // The control wrapper may prepend a generated capability file to
+            // its private snapshot. It has no editable source counterpart and
+            // must not be handed to Certbot's Augeas tree.
+            if remapped && !display.exists() {
+                continue;
+            }
+            let marker = if emitted == 0 {
+                "*".to_string()
+            } else {
+                emitted.to_string()
+            };
+            println!("  ({marker}) {}", display.display());
+            emitted += 1;
+        }
+        return;
+    }
+    if args.defines.contains_key("DUMP_RUN_CFG") {
+        println!("Server settings:");
+        let mut defines: Vec<_> = cfg.config_defines.iter().collect();
+        defines.sort_by(|left, right| left.0.cmp(right.0));
+        for (name, value) in defines {
+            if value.is_empty() {
+                println!("  Define: {name}");
+            } else {
+                println!("  Define: {name}={value}");
+            }
+        }
+        return;
+    }
+    if args.defines.contains_key("DUMP_VHOSTS") {
+        println!("VirtualHost configuration:");
+        for vhost in &cfg.vhosts {
+            println!(
+                "  {}:{:?} name={:?} docroot={:?}",
+                vhost.addrs.join(" "),
+                vhost.aliases,
+                vhost.server_name,
+                vhost.scope.content_policy.document_root
+            );
+        }
+        return;
+    }
+
     if args.audit_capabilities {
         let enabled = cfg.capabilities.enabled_names();
         let missing: Vec<_> = cfg

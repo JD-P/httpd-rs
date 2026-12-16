@@ -3722,7 +3722,13 @@ pub struct Config {
     pub modules: Vec<String>,
     /// Final global `Define` set, used by execute-on-read sections in
     /// request-parsed access files.
-    pub config_defines: HashSet<String>,
+    /// Final `Define` values after execute-on-read parsing. Runtime
+    /// introspection exposes these to Certbot's Apache frontend.
+    pub config_defines: HashMap<String, String>,
+    /// Exact configuration files successfully consumed by the frontend, in
+    /// parse order. This is distinct from the broader administrative
+    /// input inventory, which also contains certificate, map and auth files.
+    pub config_files: Vec<PathBuf>,
     pub warnings: Vec<String>,
     pub balancers: Vec<Balancer>,
     pub health_templates: HashMap<String, HealthTemplate>,
@@ -4328,6 +4334,7 @@ impl Config {
             server_root: server_root.to_path_buf(),
             include_count: 0,
             config_bytes: 0,
+            config_files: vec![path.to_path_buf()],
             admin_file_trust,
             admin_service_uid,
             admin_input_targets: lowered.admin_inputs,
@@ -4475,6 +4482,7 @@ impl Config {
             server_root: server_root.to_path_buf(),
             include_count: 0,
             config_bytes: 0,
+            config_files: Vec::new(),
             admin_file_trust,
             admin_service_uid,
             admin_input_targets: Vec::new(),
@@ -5417,6 +5425,7 @@ struct ParserState {
     server_root: PathBuf,
     include_count: usize,
     config_bytes: u64,
+    config_files: Vec<PathBuf>,
     admin_file_trust: crate::files::AdminFileTrust,
     admin_service_uid: Option<u32>,
     admin_input_targets: Vec<PathBuf>,
@@ -5798,6 +5807,7 @@ impl ParserState {
                 return;
             }
         };
+        self.config_files.push(path.to_path_buf());
         self.depth += 1;
         let logical = crate::config_frontend::logical_lines_with_numbers(text);
 
@@ -6309,7 +6319,8 @@ impl Compile {
         let server_root = p.initial_server_root.clone();
         let admin_file_trust = p.admin_file_trust;
         let admin_input_targets = p.admin_input_targets.clone();
-        let config_defines: HashSet<String> = p.defines.keys().cloned().collect();
+        let config_defines = p.defines.clone();
+        let config_files = p.config_files.clone();
         let modules: Vec<String> = {
             let mut v: Vec<String> = p.modules.into_iter().collect();
             v.sort();
@@ -6369,6 +6380,7 @@ impl Compile {
             custom_logs: Vec::new(),
             modules,
             config_defines,
+            config_files,
             warnings: Vec::new(),
             balancers: Vec::new(),
             health_templates: HashMap::new(),
@@ -11648,6 +11660,7 @@ pub(crate) fn fuzz_config(server_root: &Path) -> Config {
         server_root: server_root.to_path_buf(),
         include_count: 0,
         config_bytes: 0,
+        config_files: Vec::new(),
         admin_file_trust: crate::files::AdminFileTrust::for_current_process(),
         admin_service_uid: None,
         admin_input_targets: Vec::new(),
@@ -12451,6 +12464,10 @@ mod tests {
         let cfg = Config::load(&main, &dir, &HashMap::new(), &HashMap::new(), false).unwrap();
         assert_eq!(cfg.server_root, root);
         assert_eq!(cfg.server_name.as_deref(), Some("included.test"));
+        assert_eq!(
+            cfg.config_files,
+            vec![main.clone(), root.join("included.conf")]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -16198,6 +16215,7 @@ ServerName localhost\n\
             server_root: root.to_path_buf(),
             include_count: 0,
             config_bytes: 0,
+            config_files: Vec::new(),
             admin_file_trust: crate::files::AdminFileTrust::for_current_process(),
             admin_service_uid: None,
             admin_input_targets: Vec::new(),
@@ -16385,6 +16403,11 @@ ServerName localhost\n\
             false
         )
         .is_ok());
+        let defines = load_text("Define X value\n", false).unwrap();
+        assert_eq!(
+            defines.config_defines.get("X").map(String::as_str),
+            Some("value")
+        );
     }
 
     #[test]

@@ -88,6 +88,10 @@ cat >/etc/apache2/sites-available/example.test.conf <<'EOF'
 <VirtualHost *:80>
     ServerName example.test
     DocumentRoot /var/www/html
+    # httpd-rs implements Header directly. Keep mod_headers disabled so this
+    # fixture proves Certbot does not require an inactive Apache parser to
+    # accept the configuration before validating the selected Rust daemon.
+    Header set X-Certbot-Shim httpd-rs
     <Directory /var/www/html>
         Require all granted
     </Directory>
@@ -228,6 +232,13 @@ HTTPD_RS_SYSTEMCTL=/tmp/systemctl /usr/sbin/httpd-rs-switch --yes \
         cat /tmp/switch.log >&2
         exit 1
     }
+
+if apache2ctl configtest >/tmp/apache-inactive-configtest.log 2>&1; then
+    echo 'fixture unexpectedly enabled mod_headers for inactive Apache' >&2
+    exit 1
+fi
+grep -q "Invalid command 'Header'" /tmp/apache-inactive-configtest.log
+/usr/sbin/httpd-rsctl configtest >/dev/null
 
 certbot_args=(
     --server https://127.0.0.1:14000/dir

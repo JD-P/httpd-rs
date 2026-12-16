@@ -14,14 +14,20 @@ cat >"$work/apachectl" <<'EOF'
 printf 'apache:%s\n' "$*" >>"$SHIM_TEST_LOG"
 case "$1" in
     -v) echo 'Server version: Apache/2.4.66 (shim test)' ;;
-    configtest) echo 'Syntax OK' ;;
+    configtest)
+        [ "${SHIM_TEST_APACHE_CONFIGTEST_FAIL:-0}" != 1 ] || exit 1
+        echo 'Syntax OK'
+        ;;
 esac
 EOF
 cat >"$work/httpd-rsctl" <<'EOF'
 #!/bin/sh
 printf 'httpd-rs:%s\n' "$*" >>"$SHIM_TEST_LOG"
 case "$1" in
-    configtest) echo 'Syntax OK' ;;
+    configtest)
+        [ "${SHIM_TEST_HTTPD_CONFIGTEST_FAIL:-0}" != 1 ] || exit 1
+        echo 'Syntax OK'
+        ;;
 esac
 EOF
 cat >"$work/systemctl" <<'EOF'
@@ -39,6 +45,8 @@ run_shim() {
     HTTPD_RS_CONTROL=$work/httpd-rsctl \
     HTTPD_RS_SYSTEMCTL=$work/systemctl \
     HTTPD_RS_CERTBOT_TARGET=${HTTPD_RS_CERTBOT_TARGET:-httpd-rs} \
+    SHIM_TEST_APACHE_CONFIGTEST_FAIL=${SHIM_TEST_APACHE_CONFIGTEST_FAIL:-0} \
+    SHIM_TEST_HTTPD_CONFIGTEST_FAIL=${SHIM_TEST_HTTPD_CONFIGTEST_FAIL:-0} \
         "$shim" "$@"
 }
 
@@ -48,13 +56,45 @@ grep -qx 'apache:-v' "$log"
 
 : >"$log"
 run_shim -t -D DUMP_MODULES
-grep -qx 'apache:-t -D DUMP_MODULES' "$log"
+grep -qx 'httpd-rs:-t -D DUMP_MODULES' "$log"
 [ "$(wc -l <"$log")" -eq 1 ]
 
 : >"$log"
-run_shim configtest >/dev/null
-[ "$(sed -n '1p' "$log")" = 'apache:configtest' ]
-[ "$(sed -n '2p' "$log")" = 'httpd-rs:configtest' ]
+HTTPD_RS_CERTBOT_TARGET=apache run_shim -t -D DUMP_INCLUDES
+grep -qx 'apache:-t -D DUMP_INCLUDES' "$log"
+[ "$(wc -l <"$log")" -eq 1 ]
+
+: >"$log"
+SHIM_TEST_HTTPD_RS_ACTIVE=1 HTTPD_RS_CERTBOT_TARGET=auto \
+    run_shim -M
+grep -qx 'systemctl:is-active --quiet httpd-rs.service' "$log"
+grep -qx 'httpd-rs:-M' "$log"
+[ "$(wc -l <"$log")" -eq 2 ]
+
+: >"$log"
+SHIM_TEST_APACHE_CONFIGTEST_FAIL=1 \
+    HTTPD_RS_CERTBOT_TARGET=httpd-rs run_shim configtest >/dev/null
+grep -qx 'httpd-rs:configtest' "$log"
+[ "$(wc -l <"$log")" -eq 1 ]
+
+: >"$log"
+SHIM_TEST_HTTPD_CONFIGTEST_FAIL=1 \
+    HTTPD_RS_CERTBOT_TARGET=apache run_shim configtest >/dev/null
+grep -qx 'apache:configtest' "$log"
+[ "$(wc -l <"$log")" -eq 1 ]
+
+: >"$log"
+SHIM_TEST_HTTPD_RS_ACTIVE=1 SHIM_TEST_APACHE_CONFIGTEST_FAIL=1 \
+    HTTPD_RS_CERTBOT_TARGET=auto run_shim configtest >/dev/null
+grep -qx 'systemctl:is-active --quiet httpd-rs.service' "$log"
+grep -qx 'httpd-rs:configtest' "$log"
+[ "$(wc -l <"$log")" -eq 2 ]
+
+: >"$log"
+SHIM_TEST_HTTPD_CONFIGTEST_FAIL=1 \
+    HTTPD_RS_CERTBOT_TARGET=auto run_shim configtest >/dev/null
+grep -qx 'systemctl:is-active --quiet httpd-rs.service' "$log"
+grep -qx 'apache:configtest' "$log"
 [ "$(wc -l <"$log")" -eq 2 ]
 
 : >"$log"

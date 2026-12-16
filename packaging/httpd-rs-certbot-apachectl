@@ -122,22 +122,31 @@ run_lifecycle() {
 }
 
 run_configtest() {
-    # Certbot edits an Apache configuration, so retain Apache's syntax check
-    # for its parser assumptions and then require httpd-rs to accept the same
-    # result before Certbot is allowed to reload either daemon.
-    require_apache_control
-    "$apache_control" configtest
-    case "$target" in
+    # Validate with the daemon that Certbot will reload. The shared source
+    # configuration can legitimately contain a directive implemented by
+    # httpd-rs whose corresponding Apache DSO is not enabled (for example
+    # `Header` without mod_headers). Requiring both parsers would turn that
+    # valid configuration into a renewal-wide failure before httpd-rs's
+    # authoritative config test was reached.
+    select_lifecycle_control
+    case "$lifecycle_target" in
         httpd-rs) exec "$httpd_rs_control" configtest ;;
-        apache) exit 0 ;;
-        auto)
-            if httpd_rs_is_active; then
-                exec "$httpd_rs_control" configtest
-            fi
-            exit 0
-            ;;
-        *) die "HTTPD_RS_CERTBOT_TARGET must be auto, httpd-rs, or apache" ;;
+        apache) exec "$apache_control" configtest ;;
+        *) die "internal lifecycle target is invalid: $lifecycle_target" ;;
     esac
+}
+
+run_runtime_discovery() {
+    # DUMP_MODULES, DUMP_INCLUDES and DUMP_RUN_CFG all parse the complete
+    # configuration. Use the same selected parser as configtest so an
+    # inactive Apache DSO cannot block Certbot before validation. httpd-rsctl
+    # maps its private snapshot paths back to the editable source tree for
+    # DUMP_INCLUDES.
+    select_lifecycle_control
+    if [ "$lifecycle_target" = httpd-rs ]; then
+        exec "$httpd_rs_control" "$@"
+    fi
+    exec "$apache_control" "$@"
 }
 
 find_apache_control
@@ -145,10 +154,14 @@ find_apache_control
 [ "$#" -gt 0 ] || die "missing apachectl command"
 
 case "$1" in
-    -v|-V|-M|-S)
+    -v|-V)
         [ "$#" -eq 1 ] || die "unsupported arguments: $*"
         require_apache_control
         exec "$apache_control" "$@"
+        ;;
+    -M|-S)
+        [ "$#" -eq 1 ] || die "unsupported arguments: $*"
+        run_runtime_discovery "$@"
         ;;
     configtest)
         [ "$#" -eq 1 ] || die "unsupported configtest arguments: $*"
@@ -161,8 +174,7 @@ case "$1" in
         if [ "$#" -eq 3 ] && [ "$2" = -D ]; then
             case "$3" in
                 DUMP_MODULES|DUMP_INCLUDES|DUMP_RUN_CFG|DUMP_VHOSTS)
-                    require_apache_control
-                    exec "$apache_control" "$@"
+                    run_runtime_discovery "$@"
                     ;;
             esac
         fi

@@ -53,11 +53,13 @@ When a Certbot installation or configuration exists, `httpd-rs-switch` installs
 a deploy hook that reloads httpd-rs only while its selected service is active.
 Renewal configurations using `authenticator = apache` or `installer = apache`
 are updated to select `/usr/lib/httpd-rs/certbot-apachectl`. The same path is set
-in Certbot's `cli.ini`, so new `certbot --apache` commands select it too. The shim
-uses the real Apache control utility only for read-only version/module/include
-discovery and Apache syntax validation, also requires httpd-rs's config test
-while httpd-rs is active, and sends lifecycle commands to whichever daemon is
-active. It does not replace an Apache-owned executable. Certbot-driven httpd-rs
+in Certbot's `cli.ini`, so new `certbot --apache` commands select it too. The
+shim uses the real Apache control utility for version/build identity. Runtime
+module, include and define discovery and configuration validation use the
+daemon that will be reloaded: httpd-rs while its selected service is active,
+otherwise Apache. This permits supported directives such as `Header` even when
+the equivalent Apache DSO is not enabled. It does not replace an Apache-owned
+executable. Certbot-driven httpd-rs
 lifecycle changes use a systemd restart because the first certificate can
 introduce a new privileged port 443 listener; ordinary deploy-hook renewals
 retain a graceful reload. For a new certificate, invoke Certbot with:
