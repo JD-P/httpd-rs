@@ -59,9 +59,9 @@ fn admit_proxy_tls_dependency(
             budget.peer_handshake_bytes,
             65_535,
             budget.verification_work_units,
-            16,
+            32,
             budget.workspace_bytes,
-            262_144,
+            2_097_152,
         )
     {
         Ok(budget)
@@ -195,6 +195,25 @@ struct BoundedServerCertVerifier {
     budget: httpd_rs_verified::TlsDependencyBudget,
 }
 
+/// A valid DER certificate using ML-DSA contains one of these canonical OID
+/// TLVs, whether the algorithm is used for its public key or its signature.
+/// A false positive only increases the charge; a malformed encoding is then
+/// rejected by webpki. Scan the whole bounded chain so a PQ issuer is charged.
+fn certificate_mentions_ml_dsa(cert: &CertificateDer<'_>) -> bool {
+    use ml_dsa::pkcs8::spki::AssociatedAlgorithmIdentifier;
+    let oids = [
+        <ml_dsa::MlDsa44 as AssociatedAlgorithmIdentifier>::ALGORITHM_IDENTIFIER.oid,
+        <ml_dsa::MlDsa65 as AssociatedAlgorithmIdentifier>::ALGORITHM_IDENTIFIER.oid,
+        <ml_dsa::MlDsa87 as AssociatedAlgorithmIdentifier>::ALGORITHM_IDENTIFIER.oid,
+    ];
+    oids.iter().any(|oid| {
+        let value = oid.as_bytes();
+        cert.as_ref().windows(value.len() + 2).any(|window| {
+            window[0] == 6 && window[1] as usize == value.len() && &window[2..] == value
+        })
+    })
+}
+
 impl BoundedServerCertVerifier {
     fn new(inner: Arc<dyn ServerCertVerifier>) -> Self {
         Self {
@@ -242,9 +261,14 @@ impl ServerCertVerifier for BoundedServerCertVerifier {
                     "server certificate chain exceeds the verified TLS resource profile".into(),
                 )
             })?;
-        let Some(work_units) =
-            httpd_rs_verified::outbound_tls_verification_work_units(count as u64, bytes as u64)
-        else {
+        let post_quantum = certificate_mentions_ml_dsa(end_entity)
+            || intermediates.iter().any(certificate_mentions_ml_dsa);
+        let work = if post_quantum {
+            httpd_rs_verified::outbound_tls_post_quantum_verification_work_units
+        } else {
+            httpd_rs_verified::outbound_tls_verification_work_units
+        };
+        let Some(work_units) = work(count as u64, bytes as u64) else {
             return Err(RustlsError::General(
                 "server certificate chain exceeds the verified TLS resource profile".into(),
             ));
@@ -257,7 +281,12 @@ impl ServerCertVerifier for BoundedServerCertVerifier {
         let admission = current_outbound_tls_admission().ok_or_else(|| {
             RustlsError::General("upstream TLS verification has no resource owner".into())
         })?;
-        admission.acquire(work_units, self.budget.workspace_bytes)?;
+        let workspace_bytes = if post_quantum {
+            2_097_152
+        } else {
+            self.budget.workspace_bytes
+        };
+        admission.acquire(work_units, workspace_bytes)?;
         let result = self.inner.verify_server_cert(
             end_entity,
             intermediates,
@@ -5210,6 +5239,55 @@ mod tests {
             Err(RustlsError::General(message)) if message.contains("resource profile")
         ));
         assert_eq!(rejected_inner.observed_work.load(Ordering::Acquire), 0);
+        assert_eq!(
+            budget.slot_usage(crate::resource::SlotKind::TlsHandshake),
+            0
+        );
+    }
+
+    #[test]
+    fn outbound_ml_dsa_certificate_gets_post_quantum_charge() {
+        use rustls::pki_types::pem::PemObject;
+
+        let cert =
+            CertificateDer::from_pem_slice(include_bytes!("../tests/fixtures/ml_dsa/server.pem"))
+                .unwrap();
+        assert!(certificate_mentions_ml_dsa(&cert));
+        assert!(!certificate_mentions_ml_dsa(&CertificateDer::from(
+            vec![0u8; 1024]
+        )));
+        let classical =
+            httpd_rs_verified::outbound_tls_verification_work_units(1, cert.as_ref().len() as u64)
+                .unwrap();
+        let pq = httpd_rs_verified::outbound_tls_post_quantum_verification_work_units(
+            1,
+            cert.as_ref().len() as u64,
+        )
+        .unwrap();
+        assert!(pq > classical);
+
+        let budget = Arc::new(crate::resource::ResourceBudget::default());
+        let inner = Arc::new(ObservingServerVerifier {
+            budget: Arc::clone(&budget),
+            observed_work: std::sync::atomic::AtomicU64::new(0),
+        });
+        let verifier = BoundedServerCertVerifier::new(inner.clone());
+        let admission = Arc::new(OutboundTlsAdmission::new(
+            budget.context("192.0.2.11".parse().unwrap()),
+        ));
+        admission.start_key_exchange().unwrap();
+        let _guard = enter_sync_outbound_tls_admission(Arc::clone(&admission));
+        verifier
+            .verify_server_cert(
+                &cert,
+                &[],
+                &ServerName::try_from("localhost").unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .unwrap();
+        assert_eq!(inner.observed_work.load(Ordering::Acquire), pq);
+        admission.release();
         assert_eq!(
             budget.slot_usage(crate::resource::SlotKind::TlsHandshake),
             0

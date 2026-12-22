@@ -65,6 +65,7 @@ pub mod scope_policy;
 pub mod server;
 pub mod status;
 pub mod tls;
+mod tls_ml_dsa;
 mod tls_provider;
 pub mod util;
 

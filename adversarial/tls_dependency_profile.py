@@ -50,6 +50,8 @@ def key_and_csr(key: Path, csr: Path, subject: str, algorithm: str) -> None:
         key_args = ["-newkey", "ed25519"]
     elif algorithm in {"rsa2048", "rsa4096", "rsa8192"}:
         key_args = ["-newkey", f"rsa:{algorithm.removeprefix('rsa')}"]
+    elif algorithm in {"mldsa44", "mldsa65", "mldsa87"}:
+        key_args = ["-newkey", f"ML-DSA-{algorithm.removeprefix('mldsa')}"]
     else:
         raise ValueError(f"unsupported key algorithm {algorithm}")
     run(
@@ -409,6 +411,8 @@ def make_fixture(root: Path, intermediates: int, names: int, algorithm: str) -> 
         root_key_args = ["-newkey", "ec", "-pkeyopt", f"ec_paramgen_curve:{curve}"]
     elif algorithm == "ed25519":
         root_key_args = ["-newkey", "ed25519"]
+    elif algorithm in {"mldsa44", "mldsa65", "mldsa87"}:
+        root_key_args = ["-newkey", f"ML-DSA-{algorithm.removeprefix('mldsa')}"]
     else:
         root_key_args = ["-newkey", f"rsa:{algorithm.removeprefix('rsa')}"]
     run(
@@ -757,7 +761,7 @@ def main() -> int:
     parser.add_argument("--names", type=int, default=0)
     parser.add_argument(
         "--algorithm",
-        choices=("p256", "p384", "ed25519", "rsa2048", "rsa4096", "rsa8192"),
+        choices=("p256", "p384", "ed25519", "rsa2048", "rsa4096", "rsa8192", "mldsa44", "mldsa65", "mldsa87"),
         default="p256",
     )
     parser.add_argument("--handshakes", type=int, default=32)

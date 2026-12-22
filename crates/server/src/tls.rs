@@ -1722,6 +1722,7 @@ pub(crate) fn prepare_server_config(
         Arc::clone(&cfg.backend_identities),
     )
     .map_err(|error| certbot_first_issuance_error(error, default_ssl, default_server_name))?;
+    let mut post_quantum_key = crate::tls_ml_dsa::is_ml_dsa_key(&default_cert);
     let default_key: SharedKey = Arc::new(RwLock::new(default_cert));
     let mut refreshes = Vec::new();
     if let Some(mut refresh) = default_refresh {
@@ -1757,6 +1758,7 @@ pub(crate) fn prepare_server_config(
                 .map_err(|error| {
                     certbot_first_issuance_error(error, &v.ssl, v.server_name.as_deref())
                 })?;
+                post_quantum_key |= crate::tls_ml_dsa::is_ml_dsa_key(&cert);
                 let shared = Arc::new(RwLock::new(cert));
                 if let Some(mut refresh) = refresh {
                     refresh.key = Arc::downgrade(&shared);
@@ -1795,6 +1797,13 @@ pub(crate) fn prepare_server_config(
     }
 
     let versions = protocol_versions(default_ssl.protocols.as_deref())?;
+    if post_quantum_key
+        && !versions
+            .iter()
+            .any(|version| version.version == rustls::ProtocolVersion::TLSv1_3)
+    {
+        return Err("ML-DSA certificates require TLSv1.3 in SSLProtocol".into());
+    }
     let revocation_check = default_ssl
         .ca_revocation_check
         .unwrap_or(ClientRevocationCheck::None);
@@ -1808,7 +1817,11 @@ pub(crate) fn prepare_server_config(
         );
     }
     let client_auth = client_policy_mode(default_ssl) != 0;
-    let dependency_budget = httpd_rs_verified::tls_dependency_budget(client_auth);
+    let dependency_budget = if client_auth || post_quantum_key {
+        httpd_rs_verified::tls_post_quantum_dependency_budget(client_auth)
+    } else {
+        httpd_rs_verified::tls_dependency_budget(client_auth)
+    };
     let verifier: Arc<dyn ClientCertVerifier> = match default_ssl
         .verify_client
         .unwrap_or(crate::config::ClientVerify::None)
@@ -2848,6 +2861,71 @@ mod tests {
     }
 
     #[test]
+    fn listener_budget_covers_ml_dsa_sni_and_client_auth() {
+        let dir = tempdir("ml-dsa-listener-budget");
+        let (classical_cert, classical_key) = make_cert(&dir);
+        let ml_dsa_cert = dir.join("ml-dsa-server.pem");
+        let ml_dsa_key = dir.join("ml-dsa-server.key");
+        let ml_dsa_ca = dir.join("ml-dsa-ca.pem");
+        std::fs::write(
+            &ml_dsa_cert,
+            include_bytes!("../tests/fixtures/ml_dsa/server.pem"),
+        )
+        .unwrap();
+        std::fs::write(
+            &ml_dsa_key,
+            include_bytes!("../tests/fixtures/ml_dsa/server.key"),
+        )
+        .unwrap();
+        std::fs::write(
+            &ml_dsa_ca,
+            include_bytes!("../tests/fixtures/ml_dsa/ca.pem"),
+        )
+        .unwrap();
+        let config = test_config(
+            &dir,
+            &format!(
+                "Listen 127.0.0.1:443\n<VirtualHost *:443>\nServerName first.test\nSSLEngine On\nSSLCertificateFile {}\nSSLCertificateKeyFile {}\n</VirtualHost>\n<VirtualHost *:443>\nServerName localhost\nSSLEngine On\nSSLCertificateFile {}\nSSLCertificateKeyFile {}\n</VirtualHost>\n",
+                classical_cert.display(), classical_key.display(),
+                ml_dsa_cert.display(), ml_dsa_key.display(),
+            ),
+        );
+        assert_eq!(
+            prepare_server_config(&config, 443, Some("127.0.0.1".parse().unwrap()))
+                .unwrap()
+                .dependency_budget(),
+            Some(httpd_rs_verified::tls_post_quantum_dependency_budget(false)),
+        );
+
+        let mtls = test_config(
+            &dir,
+            &format!(
+                "Listen 127.0.0.1:443\nSSLEngine On\nSSLCertificateFile {}\nSSLCertificateKeyFile {}\nSSLVerifyClient require\nSSLCACertificateFile {}\n",
+                classical_cert.display(), classical_key.display(), ml_dsa_ca.display(),
+            ),
+        );
+        assert_eq!(
+            prepare_server_config(&mtls, 443, Some("127.0.0.1".parse().unwrap()))
+                .unwrap()
+                .dependency_budget(),
+            Some(httpd_rs_verified::tls_post_quantum_dependency_budget(true)),
+        );
+        let tls12_only = test_config(
+            &dir,
+            &format!(
+                "Listen 127.0.0.1:443\nSSLEngine On\nSSLProtocol TLSv1.2\nSSLCertificateFile {}\nSSLCertificateKeyFile {}\n",
+                ml_dsa_cert.display(), ml_dsa_key.display(),
+            ),
+        );
+        assert!(
+            prepare_server_config(&tls12_only, 443, Some("127.0.0.1".parse().unwrap()))
+                .err()
+                .is_some_and(|error| error.contains("require TLSv1.3"))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn broker_allowlist_is_exact_deduplicated_and_bounded() {
         let dir = tempdir("broker-allowlist");
         let cert = dir.join("cert.pem");
@@ -2897,6 +2975,84 @@ mod tests {
         assert!(read_key(&garbage).is_err());
         assert!(read_crls(&garbage).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn synthetic_mtc_certificate_loads_and_rotates_through_normal_tls_paths() {
+        use base64::Engine as _;
+
+        let dir = tempdir("mtc-rotation");
+        let cert_file = dir.join("cert.pem");
+        let key_file = dir.join("privkey.pem");
+        let first = crate::tls_ml_dsa::tests::synthetic_mtc_certificate();
+        let encode = |cert: &CertificateDer<'_>| {
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                base64::engine::general_purpose::STANDARD.encode(cert.as_ref())
+            )
+        };
+        std::fs::write(&cert_file, encode(&first)).unwrap();
+        std::fs::write(&key_file, crate::tls_ml_dsa::tests::SERVER_KEY).unwrap();
+        let ssl = SslConfig {
+            cert_file: Some(cert_file.clone()),
+            key_file: Some(key_file),
+            ..SslConfig::default()
+        };
+        let provider = crate::tls_provider::provider_for_cpu(false);
+        let (loaded, _) = load_key(&ssl, &provider, None).unwrap();
+        assert_eq!(loaded.cert[0].as_ref(), first.as_ref());
+
+        // An ACME client replaces the certificate and then reloads; the next
+        // TLS generation must pick up those bytes.
+        let mut renewed = first.as_ref().to_vec();
+        *renewed.last_mut().unwrap() ^= 1;
+        let renewed = CertificateDer::from(renewed);
+        let staged = dir.join("renewed-cert.pem");
+        std::fs::write(&staged, encode(&renewed)).unwrap();
+        std::fs::rename(staged, &cert_file).unwrap();
+        let (loaded, _) = load_key(&ssl, &provider, None).unwrap();
+        assert_eq!(loaded.cert[0].as_ref(), renewed.as_ref());
+        assert_ne!(loaded.cert[0].as_ref(), first.as_ref());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn boulder_mtc_certificate_and_ml_dsa_key_reload_together() {
+        use rustls::pki_types::pem::PemObject as _;
+
+        const FIRST_CERT: &[u8] = include_bytes!("../tests/fixtures/mtc_boulder/first.pem");
+        const FIRST_KEY: &[u8] = include_bytes!("../tests/fixtures/mtc_boulder/first.key");
+        const RENEWED_CERT: &[u8] = include_bytes!("../tests/fixtures/mtc_boulder/renewed.pem");
+        const RENEWED_KEY: &[u8] = include_bytes!("../tests/fixtures/mtc_boulder/renewed.key");
+
+        let dir = tempdir("boulder-mtc-rotation");
+        let cert_file = dir.join("cert.pem");
+        let key_file = dir.join("privkey.pem");
+        std::fs::write(&cert_file, FIRST_CERT).unwrap();
+        std::fs::write(&key_file, FIRST_KEY).unwrap();
+        let ssl = SslConfig {
+            cert_file: Some(cert_file.clone()),
+            key_file: Some(key_file.clone()),
+            ..SslConfig::default()
+        };
+        let provider = crate::tls_provider::provider_for_cpu(false);
+        let (first, _) = load_key(&ssl, &provider, None).unwrap();
+        assert!(crate::tls_ml_dsa::is_ml_dsa_key(&first));
+        assert_eq!(
+            first.cert[0],
+            CertificateDer::from_pem_slice(FIRST_CERT).unwrap()
+        );
+
+        std::fs::write(&cert_file, RENEWED_CERT).unwrap();
+        std::fs::write(&key_file, RENEWED_KEY).unwrap();
+        let (renewed, _) = load_key(&ssl, &provider, None).unwrap();
+        assert!(crate::tls_ml_dsa::is_ml_dsa_key(&renewed));
+        assert_eq!(
+            renewed.cert[0],
+            CertificateDer::from_pem_slice(RENEWED_CERT).unwrap()
+        );
+        assert_ne!(first.cert[0], renewed.cert[0]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

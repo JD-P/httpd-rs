@@ -3017,9 +3017,9 @@ async fn admit_tls_connection(
         tls_dependency.peer_handshake_bytes,
         65_535,
         tls_dependency.verification_work_units,
-        16,
+        32,
         tls_dependency.workspace_bytes,
-        262_144,
+        2_097_152,
     ) {
         return Err(io::Error::other("TLS dependency boundary rejected"));
     }

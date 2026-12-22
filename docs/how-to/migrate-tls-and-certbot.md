@@ -13,12 +13,89 @@ need to request replacement certificates only because you switch web servers.
 
 For TLS 1.3, httpd-rs prefers the hybrid `X25519MLKEM768` key exchange when the
 peer supports it. It uses Graviola on CPUs with the required instruction set and
-a portable Ring plus libcrux provider on older CPUs. Existing Certbot
-certificates continue to authenticate the connection. Post-quantum certificate
-formats and signatures require separate certificate and ACME support.
+a portable Ring plus libcrux provider on older CPUs. Both providers can sign
+and verify TLS 1.3 ML-DSA-44/65/87 certificates through the pinned RustCrypto
+`ml-dsa` adapter. It accepts seed-only PKCS#8 and OpenSSL's seed-plus-expanded
+PKCS#8 after checking the expanded key against the seed. Existing Certbot
+certificates continue to work. Let's Encrypt's Merkle Tree Certificate (MTC)
+proof validation, ACME profile handling and TLS `trust_anchors` negotiation are
+not yet supported. The existing PEM loader has presented both a synthetic MTC
+envelope and a Boulder-generated standalone MTC with an ML-DSA key in isolated
+TLS tests, but it has not been tested with an actual Let's Encrypt staging MTC.
+This does not enable MTC trust
+or mixed MTC and conventional certificate selection on one hostname.
+An ML-DSA certificate needs TLS 1.3; a TLS 1.2-only client cannot use it.
 
 This guide has separate instructions for an existing certificate and a new
 certificate.
+
+## Try a standalone MTC from Let's Encrypt staging
+
+Use an isolated test domain and a publicly reachable HTTP-01 webroot. The
+current [acme.sh staging example](https://github.com/acmesh-official/acme.sh#merkle-tree-certificate-with-lets-encrypt-staging)
+supports ML-DSA-44 and Let's Encrypt staging's `mtcshortlived` profile;
+OpenSSL 3.5 or later is required for its ML-DSA key.
+For example, after installing `acme.sh` from its trusted distribution:
+
+```sh
+acme.sh --issue --server letsencrypt_test \
+  -d pq.example.com -w /path/to/public/webroot \
+  --keylength mldsa-44 --cert-profile mtcshortlived
+install -d -m 0700 /path/to/private-test-dir
+acme.sh --install-cert --mldsa -d pq.example.com \
+  --fullchain-file /path/to/private-test-dir/cert.pem \
+  --key-file /path/to/private-test-dir/key.pem
+cargo build -p httpd-rs --locked
+python3 tests/mtc_staging.py \
+  --hostname pq.example.com \
+  --certificate /path/to/private-test-dir/cert.pem \
+  --key /path/to/private-test-dir/key.pem
+```
+
+The test starts httpd-rs on a temporary loopback port, checks configuration
+loading, and compares the certificate actually sent over TLS 1.3 with the
+input bytes. It does **not** accept or verify the Merkle proof. To test
+replacement, save the first certificate and key, renew with the same ACME
+profile, then pass the first pair with `--certificate` and `--key` and the new
+pair with `--renewed-certificate` and `--renewed-key`. The harness replaces its
+private copies and sends SIGHUP, then requires the new certificate to appear.
+`python3 tests/mtc_staging.py --synthetic` runs the same presentation and reload
+test without ACME; its proof is deliberately invalid.
+
+For a stronger local test, the repository includes two
+[Boulder-generated MTC certificates](../../crates/server/tests/fixtures/mtc_boulder/README.md)
+with ML-DSA-44 keys. Boulder verified both proofs under one throwaway test CA.
+Run the same harness with `first.pem`/`first.key` and
+`renewed.pem`/`renewed.key` from that directory and `--hostname example.com`.
+This checks a valid local MTC proof envelope and matching ML-DSA keys, but it
+still does not exercise ACME or MTC client trust.
+
+Once mixed-certificate selection is available, `acme.sh --install-cert` can use
+`--reloadcmd '/usr/lib/httpd-rs/certbot-deploy-hook'` to reload an active
+httpd-rs service after renewing its MTC files. The hook's name reflects its
+existing Certbot installation path; the reload itself does not depend on
+Certbot. The isolated staging test above deliberately leaves the live service
+and its renewal configuration alone.
+
+Do not replace a production conventional certificate with an MTC yet. The
+[TLS MTC draft](https://github.com/ietf-plants-wg/merkle-tree-certs/blob/main/draft-ietf-plants-merkle-tree-certs.md#use-in-tls)
+calls for clients to advertise the MTC authority using `trust_anchors`,
+and Rustls 0.23.46 does not expose this extension to httpd-rs's certificate
+resolver or emit the associated selection messages. Ordinary clients do not
+necessarily trust MTCs. The httpd-rs Certbot shim does not generate keys,
+select ACME profiles, or obtain certificates; it only checks configuration and
+reloads the service after an ACME client updates its files. We have not tested
+Certbot's `--csr` path with an external ML-DSA key and MTC profile.
+
+Mixed-certificate support needs a TLS interface that parses the client's
+`trust_anchors` list, selects the matching MTC only when the client also offers
+ML-DSA, advertises available trust anchors in EncryptedExtensions, and marks a
+matched certificate in its first CertificateEntry. It must retain a conventional
+fallback certificate for clients without that signal. `cargo tree -i rustls`
+currently shows the same Rustls type used directly by httpd-rs and by
+`tokio-rustls` and `rustls-graviola`; changing only one dependency cannot add
+this interface to a publishable build. It requires a compatible upstream
+Rustls release or coordinated published forks of all three crates.
 
 ## Prerequisites
 

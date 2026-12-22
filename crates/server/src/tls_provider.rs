@@ -23,13 +23,13 @@ pub(crate) fn provider() -> Arc<CryptoProvider> {
 pub(crate) fn provider_for_cpu(graviola_capable: bool) -> CryptoProvider {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if graviola_capable {
-        return rustls_graviola::default_provider();
+        return crate::tls_ml_dsa::extend_provider(rustls_graviola::default_provider(), true);
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = graviola_capable;
     let mut provider = ring::default_provider();
     provider.kx_groups.insert(0, &PORTABLE_X25519_MLKEM768);
-    provider
+    crate::tls_ml_dsa::extend_provider(provider, false)
 }
 
 #[cfg(target_arch = "x86_64")]

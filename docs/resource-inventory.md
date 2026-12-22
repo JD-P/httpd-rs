@@ -199,8 +199,11 @@ most constrained filesystem's remaining byte and inode headroom are exported
 by `server-status?auto`.
 
 Inbound rustls work has an additional shape-specific owner selected before the
-dependency is entered. Ordinary TLS reserves one work unit and 128 KiB of
-dependency workspace; mTLS reserves sixteen units and 256 KiB. The shared
+dependency is entered. Classical ordinary TLS reserves one work unit and 128
+KiB of dependency workspace; classical mTLS reserves sixteen units and 256
+KiB. An ML-DSA server key reserves eight units and 1 MiB; any mTLS listener
+reserves 32 units and 2 MiB because a peer may present an ML-DSA chain even
+when the server key is classical. The shared
 handshake pool admits 64 work units process-wide and 32 per source, while its
 rate gate admits 128 and 64 work units per second respectively. A verifier
 wrapper rejects client chains above eight total certificates or 65,535 DER
@@ -219,7 +222,9 @@ uses a handshake-scoped request/health owner and first rejects backend chains
 above eight total certificates or 65,535 aggregate DER bytes, counting
 duplicates, before webpki path construction. Admitted chains
 cost one unit per certificate plus one unit per 8 KiB of DER, up to the proved
-sixteen-unit envelope; the lease is acquired immediately before webpki and is
+sixteen-unit classical envelope. A chain containing an ML-DSA algorithm OID
+gets an eightfold work charge capped at 32 units and a 2 MiB workspace charge.
+The lease is acquired immediately before webpki and is
 retained through synchronous proxy, asynchronous WSS, or process-owned health-
 check handshake completion. The outbound rate envelope is 512 process and 256
 source work units per second: an ordinary two-certificate chain costs three
@@ -278,6 +283,9 @@ Some mutable state is intentionally process-owned rather than request-owned:
   allocator and cache-publication barrier), the immutable once-initialized
   directive registry, signal flags, logging serialization, and privileged TLS
   file-broker state;
+- once-initialized TLS provider choices and the three immutable ML-DSA
+  verification algorithms; the two provider adapters retain fixed tables of
+  three algorithms each for the process lifetime;
 - telemetry counters, thread-local formatting buffers, request-local metadata
   memoization, collision-resistant temporary-name counters, and the
   deterministic task/thread fault plans, once-initialized whole-request
@@ -316,16 +324,19 @@ whose bound or ownership evidence disappears. The OCSP in-memory staple cache,
 which formerly capped each response but not their aggregate, is independently
 limited to 256 entries and 64 MiB.
 
-Third-party calls have a separate closed boundary inventory. All 23 direct
+Third-party calls have a separate closed boundary inventory. All 25 direct
 dependencies in the OS, proof, PCRE2 and server manifests are assigned one
 resource-review class; changing a manifest or adding another occurrence of a
-variable-cost namespace fails `tests/resource_inventory.py`. Nine concrete
+variable-cost namespace fails `tests/resource_inventory.py`. Eleven concrete
 request/backend-influenced entry points cover bcrypt, gzip/Brotli, regex
 compile and match, access-file aggregate regex compilation, rustls listener
 and proxy handshakes, the vendored h2 handshake/codec and webpki OCSP
 validation. Each consumes the executable Verus `dependency_call_admit`
 predicate, which jointly requires a live surrounding owner and input, work and
-workspace bounds.
+workspace bounds. The ML-DSA signing and verification entry points add two
+explicit dependency contracts, bringing that reviewed boundary count to
+eleven. Their work and workspace numbers remain calibration assumptions,
+not proofs of the cryptographic implementation's worst-case resource use.
 
 This audit found a real lifetime seam in the regex dependency. Its bounded
 lazy-DFA tier used to be constructed on the second search, so compilation and

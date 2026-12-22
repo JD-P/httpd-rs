@@ -30986,4 +30986,79 @@ pub proof fn completed_fastcgi_request_has_one_ordered_terminal_sequence(
 {
 }
 
+/// Conservative admission for ML-DSA TLS. A server with client authentication
+/// must use this profile even when its own key is classical: the peer can
+/// present an ML-DSA leaf and path. The dependency still supplies the
+/// computational bound; these numbers govern concurrency and rate admission.
+pub open spec fn tls_post_quantum_dependency_budget_spec(client_auth: bool) -> TlsDependencyBudget {
+    if client_auth {
+        TlsDependencyBudget {
+            peer_handshake_bytes: 65_535,
+            verification_work_units: 32,
+            workspace_bytes: 2_097_152,
+            max_presented_certificates: 8,
+            max_presented_certificate_bytes: 65_535,
+        }
+    } else {
+        TlsDependencyBudget {
+            peer_handshake_bytes: 65_535,
+            verification_work_units: 8,
+            workspace_bytes: 1_048_576,
+            max_presented_certificates: 0,
+            max_presented_certificate_bytes: 0,
+        }
+    }
+}
+
+pub fn tls_post_quantum_dependency_budget(client_auth: bool) -> (budget: TlsDependencyBudget)
+    ensures
+        budget == tls_post_quantum_dependency_budget_spec(client_auth),
+        budget.peer_handshake_bytes == 65_535,
+        budget.verification_work_units >= 8,
+        budget.verification_work_units <= 32,
+        budget.workspace_bytes <= 2_097_152,
+        client_auth ==> budget.max_presented_certificates == 8,
+        !client_auth ==> budget.max_presented_certificates == 0,
+{
+    if client_auth {
+        TlsDependencyBudget {
+            peer_handshake_bytes: 65_535,
+            verification_work_units: 32,
+            workspace_bytes: 2_097_152,
+            max_presented_certificates: 8,
+            max_presented_certificate_bytes: 65_535,
+        }
+    } else {
+        TlsDependencyBudget {
+            peer_handshake_bytes: 65_535,
+            verification_work_units: 8,
+            workspace_bytes: 1_048_576,
+            max_presented_certificates: 0,
+            max_presented_certificate_bytes: 0,
+        }
+    }
+}
+
+/// ML-DSA certificate paths and CertificateVerify signatures are charged more
+/// than classical paths. Saturation at 32 ensures even the largest admitted
+/// chain consumes one full per-client TLS work slot.
+pub fn outbound_tls_post_quantum_verification_work_units(
+    count: u64,
+    bytes: u64,
+) -> (work: Option<u64>)
+    ensures
+        work.is_some() == tls_certificate_shape_spec(
+            count,
+            bytes,
+            outbound_tls_dependency_budget_spec(),
+        ),
+        work.is_some() ==> work.unwrap() >= 8,
+        work.is_some() ==> work.unwrap() <= 32,
+{
+    match outbound_tls_verification_work_units(count, bytes) {
+        Some(base) => Some(if base >= 4 { 32 } else { base * 8 }),
+        None => None,
+    }
+}
+
 } // verus!

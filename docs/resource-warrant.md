@@ -267,11 +267,22 @@ constant. `tls_dependency_budget` selects a proved ordinary/mTLS profile;
 weighted CPU and typed dependency-workspace leases are acquired together
 before rustls and released after the handshake. Rustls's 65,535-byte reassembly
 limit is dependency-derived, while a local verifier wrapper enforces eight
-presented certificates before webpki. The remaining 1/16-unit CPU and 128/256
+presented certificates before webpki. The classical 1/16-unit CPU and 128/256
 KiB workspace envelopes come from the retained adversarial calibration across
 chain ambiguity, name constraints and P-256, P-384, Ed25519 and RSA signatures
 through webpki's 8192-bit maximum. Dependency
 upgrades must rerun that matrix.
+
+ML-DSA has separate profiled admission: an ML-DSA server key charges eight
+work units and 1 MiB workspace; any mTLS listener charges 32 units and 2 MiB
+because a client can present an ML-DSA chain even if the server key is
+classical. An HTTPS backend chain containing an ML-DSA algorithm OID charges
+up to 32 units and 2 MiB instead of the classical shape charge. This OID scan
+can overcharge a certificate; webpki still decides validity. The profile
+script exercises ML-DSA-44/65/87 chains with OpenSSL 3.5+ and measured
+materially higher CPU use for ambiguous ML-DSA paths. These budgets bound
+admission and concurrency; they are calibrated dependency assumptions, not a
+formal upper bound on ML-DSA cycles or allocator use.
 
 The first application found regex tier construction occurring on the second
 request rather than at configuration compilation. Both tiers now compile at

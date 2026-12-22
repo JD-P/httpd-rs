@@ -22,19 +22,23 @@ DEPENDENCY_CLASSES = {
     "h2": "vendored-protocol-state-machine",
     "http": "protocol-types",
     "libc": "audited-os-boundary",
+    "libcrux-ml-kem": "bounded-post-quantum-key-exchange",
     "md-5": "bounded-linear-crypto",
     "mimalloc": "process-allocator-backstop",
+    "ml-dsa": "variable-cost-post-quantum-signature",
     "regex-automata": "bounded-automata-engine",
     "regex-syntax": "bounded-parser",
     "ring": "bounded-crypto",
     "rustix": "audited-os-boundary",
     "rustls": "bounded-crypto-protocol",
+    "rustls-graviola": "bounded-crypto-provider",
     "subtle": "constant-time-primitive",
     "tokio": "bounded-runtime",
     "tokio-rustls": "bounded-crypto-protocol",
     "vstd": "proof-runtime",
     "webpki": "bounded-certificate-validation",
     "webpki-roots": "immutable-trust-store",
+    "zeroize": "secret-memory-clearing",
 }
 
 EXPECTED_MANIFEST_DEPENDENCIES = {
@@ -47,7 +51,8 @@ EXPECTED_MANIFEST_DEPENDENCIES = {
         "httpd-rs-os", "httpd-rs-verified", "httpd-rs-pcre2", "libc", "rustix",
         "rustls", "tokio", "tokio-rustls", "h2", "bytes", "http",
         "subtle", "ring", "md-5", "base64", "bcrypt", "flate2", "brotli",
-        "webpki-roots", "webpki", "mimalloc",
+        "webpki-roots", "webpki", "mimalloc", "libcrux-ml-kem",
+        "rustls-graviola", "ml-dsa", "zeroize",
     },
 }
 
@@ -69,7 +74,11 @@ VARIABLE_DEPENDENCY_NAMESPACES = {
     ("crates/server/src/server.rs", "h2"): 1,
     ("crates/server/src/server.rs", "rustls"): 5,
     ("crates/server/src/server.rs", "tokio_rustls"): 5,
-    ("crates/server/src/tls.rs", "rustls"): 14,
+    ("crates/server/src/tls.rs", "rustls"): 15,
+    ("crates/server/src/tls_ml_dsa.rs", "ml_dsa"): 7,
+    ("crates/server/src/proxy.rs", "ml_dsa"): 4,
+    ("crates/server/src/tls_provider.rs", "libcrux_ml_kem"): 1,
+    ("crates/server/src/tls_provider.rs", "rustls_graviola"): 1,
     ("crates/server/src/whole_request_fuzz.rs", "h2"): 2,
     ("crates/pcre2/src/lib.rs", "regex_automata"): 1,
     ("crates/pcre2/src/lib.rs", "regex_syntax"): 16,
@@ -113,6 +122,17 @@ DEPENDENCY_BOUNDARY_CONTRACTS = {
         ("crates/server/src/tls.rs", "BoundedClientCertVerifier"),
         ("crates/verified/src/lib.rs", "tls_dependency_budget"),
         ("crates/server/src/server.rs", "TLS handshake timed out"),
+    ),
+    ("crates/server/src/tls_ml_dsa.rs", "fn verify_signature("): (
+        ("crates/server/src/proxy.rs", "BoundedServerCertVerifier"),
+        ("crates/server/src/tls.rs", "BoundedClientCertVerifier"),
+        ("crates/server/src/proxy.rs", "outbound_tls_post_quantum_verification_work_units"),
+        ("crates/verified/src/lib.rs", "tls_post_quantum_dependency_budget"),
+    ),
+    ("crates/server/src/tls_ml_dsa.rs", "fn sign(&self, message: &[u8])"): (
+        ("crates/server/src/server.rs", "try_reserve_tls_handshake"),
+        ("crates/server/src/resource.rs", "TlsHandshakeLease"),
+        ("crates/verified/src/lib.rs", "tls_post_quantum_dependency_budget"),
     ),
     ("crates/server/src/h2.rs", "builder.handshake(io)"): (
         ("crates/server/src/h2.rs", "dependency_call_admit"),
@@ -200,6 +220,13 @@ ALLOWED_MUTABLE_STATICS = {
     ("status.rs", "START"), ("status.rs", "REQUESTS"),
     ("status.rs", "BYTES"),
     ("tls.rs", "PRIVILEGED_FILE_BROKER"),
+    ("tls_ml_dsa.rs", "RING"), ("tls_ml_dsa.rs", "GRAVIOLA"),
+    ("tls_ml_dsa.rs", "ML_DSA_44_VERIFY"), ("tls_ml_dsa.rs", "ML_DSA_65_VERIFY"),
+    ("tls_ml_dsa.rs", "ML_DSA_87_VERIFY"),
+    ("tls_ml_dsa.rs", "ML_DSA_44_LIST"), ("tls_ml_dsa.rs", "ML_DSA_65_LIST"),
+    ("tls_ml_dsa.rs", "ML_DSA_87_LIST"),
+    ("tls_provider.rs", "PROVIDER"),
+    ("tls_provider.rs", "PORTABLE_X25519_MLKEM768"),
     ("util.rs", "HTTP_DATE_CACHE"),
     ("whole_request_fuzz.rs", "FIXTURE"),
 }
@@ -247,6 +274,9 @@ SHARED_STATIC_CONTRACTS = {
         "CONNECTION_WORK_QUEUE", "shared_queue_push_admit", "VecDeque",
     ),
     ("tls.rs", "PRIVILEGED_FILE_BROKER"): ("tls_file_specs", "HashMap"),
+    ("tls_ml_dsa.rs", "RING"): ("OnceLock<Adapter>", "Box::leak"),
+    ("tls_ml_dsa.rs", "GRAVIOLA"): ("OnceLock<Adapter>", "Box::leak"),
+    ("tls_provider.rs", "PROVIDER"): ("OnceLock<Arc<CryptoProvider>>", "provider_for_cpu"),
 }
 
 # Shared collections owned by a Config/connection rather than a static still
