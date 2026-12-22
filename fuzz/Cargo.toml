@@ -13,6 +13,8 @@ httpd-rs = { path = "../crates/server", features = ["fuzzing"] }
 httpd-rs-pcre2 = { path = "../crates/pcre2" }
 pcre2-c-oracle = { package = "pcre2", version = "=0.2.11" }
 pcre2-c-oracle-sys = { package = "pcre2-sys", version = "=0.2.10" }
+graviola = "=0.4.6"
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem768"] }
 
 [[bin]]
 name = "http_request"
@@ -178,6 +180,13 @@ bench = false
 [[bin]]
 name = "tls_identity_reload"
 path = "fuzz_targets/tls_identity_reload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pq_kem_differential"
+path = "fuzz_targets/pq_kem_differential.rs"
 test = false
 doc = false
 bench = false

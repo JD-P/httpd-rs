@@ -76,6 +76,7 @@ fn admit_proxy_tls_dependency(
 #[derive(Debug)]
 struct OutboundTlsAdmission {
     context: crate::resource::ResourceContext,
+    key_exchange_lease: Mutex<Option<crate::resource::TlsHandshakeLease>>,
     lease: Mutex<Option<crate::resource::TlsHandshakeLease>>,
 }
 
@@ -83,11 +84,42 @@ impl OutboundTlsAdmission {
     fn new(context: crate::resource::ResourceContext) -> Self {
         Self {
             context,
+            key_exchange_lease: Mutex::new(None),
             lease: Mutex::new(None),
         }
     }
 
+    fn start_key_exchange(&self) -> std::io::Result<()> {
+        let mut owner = self
+            .key_exchange_lease
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if owner.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "upstream TLS key exchange already admitted",
+            ));
+        }
+        *owner = Some(self.context.budget().try_profiled_outbound_tls_handshake(
+            &self.context,
+            1,
+            4 * 1024,
+        )?);
+        Ok(())
+    }
+
     fn acquire(&self, work_units: u64, workspace_bytes: u64) -> Result<(), RustlsError> {
+        if self
+            .key_exchange_lease
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .is_none()
+        {
+            return Err(RustlsError::General(
+                "upstream TLS key exchange has no resource owner".into(),
+            ));
+        }
         let mut owner = self.lease.lock().unwrap_or_else(|error| error.into_inner());
         if owner.is_some() {
             return Err(RustlsError::General(
@@ -107,6 +139,10 @@ impl OutboundTlsAdmission {
 
     fn release(&self) {
         self.lease
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        self.key_exchange_lease
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
@@ -2998,6 +3034,7 @@ async fn connect_async(
         ));
     }
     let admission = Arc::new(OutboundTlsAdmission::new(resource_context.clone()));
+    admission.start_key_exchange()?;
     let result = ASYNC_OUTBOUND_TLS_ADMISSION
         .scope(Arc::clone(&admission), async move {
             tokio::time::timeout(remaining, connector.connect(name, stream)).await
@@ -3518,10 +3555,14 @@ fn build_client_config(scope: &Scope) -> Result<Arc<rustls::ClientConfig>, Strin
     } else {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
-    let verifier = WebPkiServerVerifier::builder(Arc::new(roots))
-        .build()
-        .map_err(|error| format!("cannot build proxy TLS verifier: {error}"))?;
-    let mut config = rustls::ClientConfig::builder()
+    let provider = crate::tls_provider::provider();
+    let verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+            .build()
+            .map_err(|error| format!("cannot build proxy TLS verifier: {error}"))?;
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("cannot configure proxy TLS versions: {error}"))?
         .with_webpki_verifier(Arc::clone(&verifier))
         .with_no_client_auth();
     config
@@ -3637,10 +3678,11 @@ fn connect(
         let _dependency = admit_proxy_tls_dependency(&backend.host)?;
         let name = tls_server_name(&backend.host)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad TLS host"))?;
+        let admission = Arc::new(OutboundTlsAdmission::new(resource_context.clone()));
+        admission.start_key_exchange()?;
         let mut conn = ClientConnection::new(client_config(scope)?, name)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let mut tcp = tcp;
-        let admission = Arc::new(OutboundTlsAdmission::new(resource_context.clone()));
         let _admission_guard = enter_sync_outbound_tls_admission(Arc::clone(&admission));
         let handshake = (|| {
             while conn.is_handshaking() {
@@ -5136,6 +5178,7 @@ mod tests {
         });
         let verifier = BoundedServerCertVerifier::new(inner.clone());
         let admission = Arc::new(OutboundTlsAdmission::new(context));
+        admission.start_key_exchange().unwrap();
         let _guard = enter_sync_outbound_tls_admission(Arc::clone(&admission));
         let leaf = CertificateDer::from(vec![0u8; 1024]);
         let intermediate = CertificateDer::from(vec![0u8; 1024]);
@@ -5143,7 +5186,8 @@ mod tests {
         verifier
             .verify_server_cert(&leaf, &[intermediate], &name, &[], UnixTime::now())
             .unwrap();
-        // Two certificates plus one 8-KiB input quantum.
+        // The key exchange lease is replaced by the shape-weighted verifier lease.
+        // Two certificates plus one 8-KiB input quantum occupy three units.
         assert_eq!(inner.observed_work.load(Ordering::Acquire), 3);
         assert_eq!(
             budget.slot_usage(crate::resource::SlotKind::TlsHandshake),
@@ -8248,7 +8292,9 @@ mod coverage_tests {
             .unwrap();
         let key_der = rustls::pki_types::PrivateKeyDer::from_pem_file(&key).unwrap();
         let server_config = Arc::new(
-            rustls::ServerConfig::builder()
+            rustls::ServerConfig::builder_with_provider(crate::tls_provider::provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(chain, key_der)
                 .unwrap(),
@@ -8261,6 +8307,10 @@ mod coverage_tests {
             let mut stream = rustls::StreamOwned::new(connection, tcp);
             let mut byte = [0u8; 1];
             let _ = stream.read(&mut byte);
+            assert_eq!(
+                stream.conn.negotiated_key_exchange_group().unwrap().name(),
+                rustls::NamedGroup::X25519MLKEM768
+            );
         });
         let backend = HttpBackend {
             host: "127.0.0.1".into(),
@@ -9276,6 +9326,10 @@ mod coverage_tests {
         let first = client_config(&scope).unwrap();
         let second = client_config(&scope).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(
+            first.crypto_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
         assert!(!first.enable_early_data);
         assert!(!first.enable_secret_extraction);
     }

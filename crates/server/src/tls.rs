@@ -7,7 +7,7 @@
 
 use crate::config::{vhost_port, ClientRevocationCheck, Config, HttpProtocol, SslConfig, VHost};
 use rustls::client::danger::HandshakeSignatureValid;
-use rustls::crypto::{ring, CryptoProvider};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::{Error as PemError, PemObject};
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -1659,7 +1659,7 @@ pub(crate) fn prepare_server_config(
     port: u16,
     local_ip: Option<IpAddr>,
 ) -> Result<PreparedServerConfig, String> {
-    let provider = Arc::new(ring::default_provider());
+    let provider = crate::tls_provider::provider();
     let mut applicable_vhosts: Vec<&VHost> = cfg
         .vhosts
         .iter()
@@ -1825,7 +1825,8 @@ pub(crate) fn prepare_server_config(
                     .add(cert)
                     .map_err(|e| format!("invalid client CA certificate: {e}"))?;
             }
-            let mut builder = WebPkiClientVerifier::builder(Arc::new(roots));
+            let mut builder =
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider));
             match revocation_check {
                 ClientRevocationCheck::None => {
                     if default_ssl.ca_revocation_file.is_some() {
@@ -1898,6 +1899,7 @@ pub(crate) fn prepare_server_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::crypto::ring;
     use rustls::pki_types::ServerName;
     use rustls::server::StoresServerSessions as _;
     use rustls::{ClientConfig, ClientConnection, HandshakeKind, ServerConnection};
@@ -2676,6 +2678,124 @@ mod tests {
 
     fn drive_handshake(client: &mut ClientConnection, server: &mut ServerConnection) {
         drive_handshake_result(client, server).unwrap();
+    }
+
+    #[test]
+    fn both_tls_providers_negotiate_hybrid_key_exchange() {
+        let dir = tempdir("hybrid-key-exchange");
+        let (ca, cert, key, _, _) = make_mtls_certificates(&dir);
+        let mut roots = RootCertStore::empty();
+        for certificate in read_certs(&ca).unwrap() {
+            roots.add(certificate).unwrap();
+        }
+
+        let portable = Arc::new(crate::tls_provider::provider_for_cpu(false));
+        let selected = crate::tls_provider::provider();
+        assert_eq!(
+            selected.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+
+        for (client_provider, server_provider) in [
+            (Arc::clone(&portable), Arc::clone(&portable)),
+            (Arc::clone(&portable), Arc::clone(&selected)),
+            (Arc::clone(&selected), Arc::clone(&portable)),
+        ] {
+            let client_config = ClientConfig::builder_with_provider(client_provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth();
+            let server_config = ServerConfig::builder_with_provider(server_provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(read_certs(&cert).unwrap(), read_key(&key).unwrap())
+                .unwrap();
+            let mut client = ClientConnection::new(
+                Arc::new(client_config),
+                ServerName::try_from("localhost").unwrap().to_owned(),
+            )
+            .unwrap();
+            let mut server = ServerConnection::new(Arc::new(server_config)).unwrap();
+            drive_handshake(&mut client, &mut server);
+            assert_eq!(
+                client.negotiated_key_exchange_group().unwrap().name(),
+                rustls::NamedGroup::X25519MLKEM768
+            );
+            assert_eq!(
+                server.negotiated_key_exchange_group().unwrap().name(),
+                rustls::NamedGroup::X25519MLKEM768
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn portable_hybrid_interoperates_with_openssl() {
+        let groups = std::process::Command::new("openssl")
+            .args(["list", "-tls-groups"])
+            .output()
+            .expect("openssl");
+        if !groups.status.success()
+            || !String::from_utf8_lossy(&groups.stdout).contains("X25519MLKEM768")
+        {
+            return;
+        }
+
+        let dir = tempdir("portable-openssl-hybrid");
+        let (ca, cert, key, _, _) = make_mtls_certificates(&dir);
+        let server_config = Arc::new(
+            ServerConfig::builder_with_provider(Arc::new(crate::tls_provider::provider_for_cpu(
+                false,
+            )))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(read_certs(&cert).unwrap(), read_key(&key).unwrap())
+            .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let connection = ServerConnection::new(server_config).unwrap();
+            let mut stream = rustls::StreamOwned::new(connection, socket);
+            let _ = stream.read(&mut [0u8; 1]);
+            stream
+                .conn
+                .negotiated_key_exchange_group()
+                .map(|g| g.name())
+        });
+        let output = std::process::Command::new("openssl")
+            .args([
+                "s_client",
+                "-brief",
+                "-tls1_3",
+                "-groups",
+                "X25519MLKEM768",
+                "-connect",
+                &address.to_string(),
+                "-servername",
+                "localhost",
+                "-CAfile",
+                ca.to_str().unwrap(),
+                "-verify_return_error",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Verification: OK"));
+        assert_eq!(
+            server.join().unwrap(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[derive(Debug)]

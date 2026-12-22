@@ -65,6 +65,7 @@ pub mod scope_policy;
 pub mod server;
 pub mod status;
 pub mod tls;
+mod tls_provider;
 pub mod util;
 
 #[cfg(any(test, feature = "fuzzing"))]

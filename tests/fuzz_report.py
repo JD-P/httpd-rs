@@ -553,6 +553,30 @@ def classify_declared(target: str, data: bytes, groups: dict[str, SemanticGroup]
         observe(groups, "client_certificate", byte(116) & 1)
         for offset in (0, 19, 38):
             observe(groups, "verify_mode", byte(offset + 12) % 3)
+    elif target == "pq_kem_differential":
+        seed = data[:96]
+        if len(seed) < 96:
+            seed_shape = "short"
+        elif seed == bytes(96):
+            seed_shape = "zero"
+        elif seed == bytes([255]) * 96:
+            seed_shape = "ff"
+        elif seed == bytes(range(96)):
+            seed_shape = "ramp"
+        else:
+            seed_shape = "mixed"
+        observe(groups, "seed_shape", seed_shape)
+        observe(groups, "mode", (data[96] if len(data) > 96 else 0) & 7)
+        payload_length = max(0, len(data) - 103)
+        if payload_length == 0:
+            payload_shape = "absent"
+        elif payload_length < 1088:
+            payload_shape = "partial"
+        elif payload_length < 1184:
+            payload_shape = "full_ciphertext"
+        else:
+            payload_shape = "full_public_key"
+        observe(groups, "payload_shape", payload_shape)
     elif target == "ocsp_der":
         forms = {
             "der_sequence": data.startswith(b"\x30"),
@@ -616,6 +640,11 @@ DECLARED_SPECS: dict[str, dict[str, set[str]]] = {
     },
     "tls_policy": {"policy_form": {"hostname", "wildcard", "tls12", "tls13", "all_with_exclusions", "invalid"}},
     "tls_identity_reload": {"sni": {str(i) for i in range(6)}, "authority": {str(i) for i in range(6)}, "client_certificate": {"0", "1"}, "verify_mode": {"0", "1", "2"}},
+    "pq_kem_differential": {
+        "seed_shape": {"short", "zero", "ff", "ramp", "mixed"},
+        "mode": {str(i) for i in range(8)},
+        "payload_shape": {"absent", "partial", "full_ciphertext", "full_public_key"},
+    },
     "ocsp_der": {"parser_family": {"der_sequence", "generalized_time", "http_url", "https_reject", "malformed"}},
 }
 
@@ -715,6 +744,23 @@ def declared_seeds(target: str) -> list[bytes]:
             value[115] = 5 - index
             value[116] = index & 1
             output.append(bytes(value))
+        return output
+    if target == "pq_kem_differential":
+        seeds = [
+            bytes(96),
+            bytes([255]) * 96,
+            bytes(range(96)),
+            bytes((index * 73 + 19) % 256 for index in range(96)),
+        ]
+        output = [b""]
+        for mode in range(8):
+            output.append(seeds[mode % len(seeds)] + bytes((mode, 0, 0, 1, 0, 0, 1)))
+        payload = bytes(range(256)) * 4
+        output.extend([
+            seeds[3] + bytes((3, 0, 0, 1, 0, 0, 1)) + bytes(range(16)),
+            seeds[2] + bytes((1, 0, 0, 1, 0, 0, 1)) + payload + bytes(range(64)),
+            seeds[1] + bytes((2, 0, 0, 1, 0, 0, 1)) + payload + bytes(range(160)),
+        ])
         return output
     return seeds.get(target, [])
 

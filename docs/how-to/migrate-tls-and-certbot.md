@@ -11,6 +11,12 @@ httpd-rs can use certificates that Certbot already manages. The service switch
 also configures Certbot to reload httpd-rs after a successful renewal. You do not
 need to request replacement certificates only because you switch web servers.
 
+For TLS 1.3, httpd-rs prefers the hybrid `X25519MLKEM768` key exchange when the
+peer supports it. It uses Graviola on CPUs with the required instruction set and
+a portable Ring plus libcrux provider on older CPUs. Existing Certbot
+certificates continue to authenticate the connection. Post-quantum certificate
+formats and signatures require separate certificate and ACME support.
+
 This guide has separate instructions for an existing certificate and a new
 certificate.
 

@@ -76,6 +76,9 @@ Implemented today:
   its verifier. Plaintext and unknown hash formats fail closed.
 - TLS 1.2/1.3 via Rustls with `SSLEngine`, certificate chains, SNI virtual-host
   certificate selection, ALPN and `-t` certificate validation on startup.
+  TLS 1.3 prefers the `X25519MLKEM768` hybrid key exchange. Graviola supplies
+  it on supported CPUs; older CPUs use a Ring X25519 plus portable libcrux
+  ML-KEM provider. The same selection covers HTTPS proxy backends.
   `Protocols http/1.1` disables HTTP/2 at the ALPN boundary; TLS virtual hosts
   sharing one listener must use the same `Protocols` policy because ALPN is
   negotiated before the HTTP host is known. Unsupported values, including

@@ -50,6 +50,7 @@ jobs:
           - cache_stateful
           - tls_policy
           - tls_identity_reload
+          - pq_kem_differential
           - ocsp_der
           - pcre2_differential
           - pcre2_grammar
