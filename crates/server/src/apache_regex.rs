@@ -1,9 +1,9 @@
 //! One fail-closed regex boundary for every Apache directive surface.
 //!
 //! The underlying compatibility crate admits a closed, byte-oriented PCRE2
-//! subset and executes only its translated IR. Runtime resource errors are a
-//! non-match here because directive regexes frequently guard authorization and
-//! routing decisions.
+//! subset and executes only its translated IR. Runtime resource errors must
+//! reach the request policy caller: a non-match can invert a deny rule or
+//! select a less restrictive route.
 
 use std::cell::RefCell;
 
@@ -196,13 +196,15 @@ impl Regex {
         self.inner.ucp()
     }
 
-    pub fn is_match(&self, subject: &[u8]) -> bool {
-        self.inner.is_match(subject).unwrap_or(false)
+    pub fn is_match(&self, subject: &[u8]) -> Result<bool, &'static str> {
+        self.inner
+            .is_match(subject)
+            .map_err(|_| "directive regex resource limit exceeded")
     }
 
-    pub(crate) fn is_nginx_match(&self, normalized_uri: &str) -> bool {
+    pub(crate) fn is_nginx_match(&self, normalized_uri: &str) -> Result<bool, &'static str> {
         let Some(profile) = self.nginx_profile else {
-            return false;
+            return Err("nginx regex has no certified profile");
         };
         // The exact byte slice inspected by the matcher is derived directly
         // from the already-canonical URL path passed to route selection.
@@ -213,15 +215,20 @@ impl Regex {
             self.ucp(),
             true,
         ) {
-            return false;
+            return Err("nginx regex profile refinement failed");
         }
         self.inner
             .is_match(normalized_uri.as_bytes())
-            .unwrap_or(false)
+            .map_err(|_| "nginx regex resource limit exceeded")
     }
 
-    pub fn captures<'s>(&self, subject: &'s [u8]) -> Option<httpd_rs_pcre2::bytes::Captures<'s>> {
-        self.inner.captures(subject).ok().flatten()
+    pub fn captures<'s>(
+        &self,
+        subject: &'s [u8],
+    ) -> Result<Option<httpd_rs_pcre2::bytes::Captures<'s>>, &'static str> {
+        self.inner
+            .captures(subject)
+            .map_err(|_| "directive regex resource limit exceeded")
     }
 }
 
@@ -269,10 +276,10 @@ mod tests {
     fn pcre_literal_escapes_cannot_become_backend_assertions() {
         let left = Regex::new(r"\<").unwrap();
         let right = Regex::new(r"\>").unwrap();
-        assert!(left.is_match(b"<"));
-        assert!(!left.is_match(b"word"));
-        assert!(right.is_match(b">"));
-        assert!(!right.is_match(b"word"));
+        assert!(left.is_match(b"<").unwrap());
+        assert!(!left.is_match(b"word").unwrap());
+        assert!(right.is_match(b">").unwrap());
+        assert!(!right.is_match(b"word").unwrap());
     }
 
     #[test]
@@ -293,12 +300,30 @@ mod tests {
         let caseless =
             Regex::compile_nginx("^/Admin$", httpd_rs_verified::NginxRegexModifier::Caseless)
                 .unwrap();
-        assert!(sensitive.is_nginx_match("/Admin"));
-        assert!(!sensitive.is_nginx_match("/admin"));
-        assert!(caseless.is_nginx_match("/admin"));
+        assert!(sensitive.is_nginx_match("/Admin").unwrap());
+        assert!(!sensitive.is_nginx_match("/admin").unwrap());
+        assert!(caseless.is_nginx_match("/admin").unwrap());
 
         // An ordinary Apache expression cannot accidentally enter the nginx
         // route path without the modifier/subject bridge certificate.
-        assert!(!Regex::new(".*").unwrap().is_nginx_match("/anything"));
+        assert!(Regex::new(".*")
+            .unwrap()
+            .is_nginx_match("/anything")
+            .is_err());
+    }
+
+    #[test]
+    fn request_sized_subjects_match_and_work_limit_is_an_error() {
+        let mut merged_header = b"badbot".to_vec();
+        merged_header.resize(72_000, b' ');
+        assert_eq!(
+            Regex::new("badbot").unwrap().is_match(&merged_header),
+            Ok(true)
+        );
+        let expensive = Regex::new("a{3000}").unwrap();
+        assert_eq!(
+            expensive.is_match(&vec![b'a'; 7_500]),
+            Err("directive regex resource limit exceeded"),
+        );
     }
 }

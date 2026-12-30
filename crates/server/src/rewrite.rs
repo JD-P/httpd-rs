@@ -644,7 +644,10 @@ pub fn process(scope: &Scope, req: &Request, ctx: &Context<'_>) -> Outcome {
         // A RewriteRule pattern is matched before its RewriteCond list.
         // Besides avoiding condition work for an inapplicable rule, this
         // makes the rule's `$N` captures available to condition test strings.
-        let caps = rule.pattern.captures(subject.as_bytes());
+        let caps = match rule.pattern.captures(subject.as_bytes()) {
+            Ok(caps) => caps,
+            Err(error) => return Outcome::Error(error.into()),
+        };
         let cap_strings: Vec<Vec<u8>> = if rule.negated {
             if caps.is_some() {
                 machine = rewrite_no_match_state(machine, &chain_flags, rule);
@@ -1275,6 +1278,7 @@ fn eval_cond(
             .ok_or_else(|| "internal error: RewriteCond regex was not compiled".to_string())?;
         let caps: Vec<Vec<u8>> = re
             .captures(value)
+            .map_err(str::to_string)?
             .map(|c| {
                 c.iter()
                     .map(|m| m.map(|m| m.as_bytes().to_vec()).unwrap_or_default())

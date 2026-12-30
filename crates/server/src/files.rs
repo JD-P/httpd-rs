@@ -777,11 +777,20 @@ fn fd_component(fd: libc::c_int, buf: &mut [u8; 24]) -> &CStr {
 /// path with the lexical target without allocating.
 fn with_fd_link<R>(file: &File, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     let _blocking_io = crate::resource::begin_blocking_io().ok()?;
+    // An opened but unlinked inode has no stable pathname to authorize. A
+    // procfs link can also carry " (deleted)" after this metadata snapshot,
+    // so check both the inode and the rendered link below.
+    if file.metadata().ok()?.nlink() == 0 {
+        return None;
+    }
     let mut buf = [0u8; 4096];
     let fd = file.as_raw_fd();
     let Some(dir) = proc_fd_dir() else {
         let path = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
         let bytes = path.into_os_string().into_vec();
+        if bytes.ends_with(b" (deleted)") {
+            return None;
+        }
         return Some(f(&bytes));
     };
     let mut component = [0u8; 24];
@@ -798,7 +807,13 @@ fn with_fd_link<R>(file: &File, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         // that rare case rather than falling back to the lexical path.
         let path = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
         let bytes = path.into_os_string().into_vec();
+        if bytes.ends_with(b" (deleted)") {
+            return None;
+        }
         return Some(f(&bytes));
+    }
+    if buf[..n].ends_with(b" (deleted)") {
+        return None;
     }
     Some(f(&buf[..n]))
 }
@@ -1506,12 +1521,12 @@ fn not_modified_response(
 /// A weak tag (or a list accepted by the other conditional headers) must not
 /// authorize a partial response because the bytes may be from a different
 /// representation.
-fn if_range_matches(value: &[u8], etag: Option<&str>, mtime: i64) -> bool {
+fn if_range_matches(value: &[u8], etag: Option<&[u8]>, mtime: i64) -> bool {
     let value = crate::util::trim_ascii(value);
     if let Some(candidate) = crate::http_fields::parse_entity_tag(value) {
         return !candidate.weak
             && etag
-                .and_then(|etag| crate::http_fields::parse_entity_tag(etag.as_bytes()))
+                .and_then(crate::http_fields::parse_entity_tag)
                 .is_some_and(|current| candidate.strong_eq(current));
     }
     parse_http_date(value).is_some_and(|time| time == mtime)
@@ -1606,11 +1621,19 @@ fn serve_file_inner(
     let mut len = size;
     let mut content_range: Option<String> = None;
 
-    if (is_get || is_head) && size > 0 {
+    if is_get || is_head {
         if let Some(range) = req.header("range") {
             let use_range = match req.header("if-range") {
                 None => true,
-                Some(ir) => if_range_matches(ir, tag.as_deref(), mtime),
+                Some(ir) => if_range_matches(
+                    ir,
+                    representation
+                        .headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+                        .map(|(_, value)| value.as_slice()),
+                    mtime,
+                ),
             };
             if use_range {
                 match parse_byte_range(range, size) {
@@ -3872,6 +3895,47 @@ mod tests {
             ),
         );
         assert_eq!(response.status, 500);
+        let mut policy_tag_scope = Scope::default();
+        policy_tag_scope
+            .header_policy
+            .set_headers
+            .push(("ETag".into(), "\"policy\"".into()));
+        let (file, meta) = make();
+        let mut req = request("GET", b"/file.txt");
+        req.headers.insert("range", b"bytes=1-2".to_vec());
+        req.headers.insert("if-range", b"\"policy\"".to_vec());
+        assert_eq!(
+            serve_file_inner(
+                &cfg,
+                &policy_tag_scope,
+                &req,
+                file,
+                &meta,
+                b"file.txt",
+                peer,
+                "127.0.0.1"
+            )
+            .status,
+            206,
+        );
+        std::fs::write(&path, b"").unwrap();
+        let (file, meta) = make();
+        let mut req = request("GET", b"/file.txt");
+        req.headers.insert("range", b"bytes=0-".to_vec());
+        assert_eq!(
+            serve_file_inner(
+                &cfg,
+                &scope,
+                &req,
+                file,
+                &meta,
+                b"file.txt",
+                peer,
+                "127.0.0.1"
+            )
+            .status,
+            416,
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -4470,6 +4534,9 @@ mod tests {
             Cow::Owned(path) => assert_eq!(path, target),
             Cow::Borrowed(path) => panic!("symlink target was not resolved: {path:?}"),
         }
+        std::fs::remove_file(&target).unwrap();
+        assert!(fd_path(&file).is_none());
+        assert!(fd_path_cow(&linked, &link).is_none());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

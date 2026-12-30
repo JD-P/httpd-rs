@@ -301,13 +301,17 @@ impl NginxRouteIndex {
         })
     }
 
-    fn select<'a, T>(&self, routes: &'a [Route<T>], path: &str) -> Option<&'a Route<T>> {
+    fn select_checked<'a, T>(
+        &self,
+        routes: &'a [Route<T>],
+        path: &str,
+    ) -> Result<Option<&'a Route<T>>, &'static str> {
         if !self.certified {
-            return None;
+            return Err("nginx route index is not certified");
         }
         let exact = self.exact.get(path).and_then(|index| routes.get(*index));
         if exact.is_some() {
-            return exact;
+            return Ok(exact);
         }
         let prefix = self.prefixes.iter().find_map(|index| {
             let route = routes.get(*index)?;
@@ -325,16 +329,26 @@ impl NginxRouteIndex {
                 }
             )
         }) {
-            return prefix;
+            return Ok(prefix);
         }
-        let regex_match = self.regexes.iter().find_map(|index| {
-            let route = routes.get(*index)?;
-            let RouteMatcher::Regex { regex, .. } = &route.matcher else {
-                return None;
+        let mut regex_match = None;
+        for index in &self.regexes {
+            let Some(route) = routes.get(*index) else {
+                continue;
             };
-            regex.is_nginx_match(path).then_some(route)
-        });
-        select_accumulated_route(exact, prefix, regex_match)
+            let RouteMatcher::Regex { regex, .. } = &route.matcher else {
+                continue;
+            };
+            if regex.is_nginx_match(path)? {
+                regex_match = Some(route);
+                break;
+            }
+        }
+        Ok(select_accumulated_route(exact, prefix, regex_match))
+    }
+
+    fn select<'a, T>(&self, routes: &'a [Route<T>], path: &str) -> Option<&'a Route<T>> {
+        self.select_checked(routes, path).ok().flatten()
     }
 }
 
@@ -692,18 +706,33 @@ impl<T> RouteProgram<T> {
     /// from recomputing (and potentially disagreeing about) the winning
     /// location after its policy has supplied the mapping root.
     pub(crate) fn select_with_identity(&self, server: usize, path: &str) -> Option<(&T, usize)> {
+        self.select_with_identity_checked(server, path)
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn select_with_identity_checked(
+        &self,
+        server: usize,
+        path: &str,
+    ) -> Result<Option<(&T, usize)>, &'static str> {
         let Self::Nginx {
             servers,
             route_indexes,
             ..
         } = self
         else {
-            return None;
+            return Ok(None);
         };
-        route_indexes
-            .get(server)?
-            .select(servers.get(server)?, path)
-            .map(|route| (&route.policy, route.declaration_order))
+        let Some(index) = route_indexes.get(server) else {
+            return Ok(None);
+        };
+        let Some(routes) = servers.get(server) else {
+            return Ok(None);
+        };
+        Ok(index
+            .select_checked(routes, path)?
+            .map(|route| (&route.policy, route.declaration_order)))
     }
 
     pub fn policies(&self) -> impl Iterator<Item = &T> {
@@ -743,7 +772,9 @@ impl<T> RouteProgram<T> {
         )
         .unwrap_or(u64::MAX);
         req.charge_policy_work(work)?;
-        Ok(index.select(routes, path).map(|route| &route.policy))
+        Ok(index
+            .select_checked(routes, path)?
+            .map(|route| &route.policy))
     }
 
     /// Select an nginx virtual server from the address-bucket candidates.
@@ -820,7 +851,7 @@ pub fn select_nginx_route<'a, T>(routes: &'a [Route<T>], path: &str) -> Option<&
             RouteMatcher::Regex { value, regex } => httpd_rs_verified::nginx_route_accumulate(
                 state,
                 httpd_rs_verified::NginxRouteCandidateKind::Regex,
-                regex.is_nginx_match(path),
+                regex.is_nginx_match(path).unwrap_or(false),
                 value.len() as u64,
                 route.declaration_order as u64,
                 false,

@@ -982,7 +982,9 @@ fn signature_valid(
 ) -> bool {
     let signature = &basic.bytes[basic.signature.content_start + 1..basic.signature.content_end];
     let algorithm_der = &basic.bytes[basic.algorithm.content_start..basic.algorithm.content_end];
-    let algorithms: Vec<_> = webpki::ALL_VERIFICATION_ALGS
+    let provider = crate::tls_provider::provider();
+    let supported = provider.signature_verification_algorithms.all;
+    let algorithms: Vec<_> = supported
         .iter()
         .copied()
         .filter(|algorithm| algorithm.signature_alg_id().as_ref() == algorithm_der)
@@ -1018,7 +1020,7 @@ fn signature_valid(
                 .collect();
             signer
                 .verify_for_usage(
-                    webpki::ALL_VERIFICATION_ALGS,
+                    supported,
                     &[anchor],
                     &intermediates,
                     UnixTime::now(),

@@ -539,8 +539,14 @@ fn match_proxy_inner(
             return None;
         }
         let caps = match rule.pattern.captures(url_path.as_bytes()) {
-            Some(c) => c,
-            None => continue,
+            Ok(Some(c)) => c,
+            Ok(None) => continue,
+            Err(_) => {
+                if let Some(req) = req {
+                    let _ = req.charge_policy_work(u64::MAX);
+                }
+                return None;
+            }
         };
         let backend = match parse_backend(&rule.backend) {
             Some(b) => b,
@@ -783,8 +789,21 @@ fn connect_with_proof(
     policy: Option<&FastCgiStablePathPolicy>,
     stable_path: &mut StableFastCgiPathProof,
     request_scope: Option<&crate::resource::RequestScope>,
-) -> io::Result<Box<dyn ReadWrite>> {
+) -> io::Result<(DeadlineStream, DeadlineStream)> {
     let deadline = Instant::now() + timeout;
+    let pair = |socket: Box<dyn ReadWrite>, read_socket: Box<dyn ReadWrite>| {
+        let writer = DeadlineStream {
+            inner: socket,
+            deadline,
+            scope: request_scope.cloned(),
+        };
+        let reader = DeadlineStream {
+            inner: read_socket,
+            deadline,
+            scope: request_scope.cloned(),
+        };
+        (writer, reader)
+    };
     match &backend.transport {
         Transport::Unix(path) => {
             let before = policy
@@ -816,11 +835,8 @@ fn connect_with_proof(
             }
             s.set_read_timeout(Some(quantum))?;
             s.set_write_timeout(Some(quantum))?;
-            Ok(Box::new(DeadlineStream {
-                inner: Box::new(s),
-                deadline,
-                scope: request_scope.cloned(),
-            }))
+            let read_socket = s.try_clone()?;
+            Ok(pair(Box::new(s), Box::new(read_socket)))
         }
         Transport::Tcp(host, port) => {
             if policy.is_some() {
@@ -864,11 +880,8 @@ fn connect_with_proof(
                             }
                             s.set_read_timeout(Some(quantum))?;
                             s.set_write_timeout(Some(quantum))?;
-                            return Ok(Box::new(DeadlineStream {
-                                inner: Box::new(s),
-                                deadline,
-                                scope: request_scope.cloned(),
-                            }));
+                            let read_socket = s.try_clone()?;
+                            return Ok(pair(Box::new(s), Box::new(read_socket)));
                         }
                         Err(error)
                             if error.kind() == io::ErrorKind::TimedOut
@@ -895,7 +908,7 @@ fn connect(
     timeout: Duration,
     policy: Option<&FastCgiStablePathPolicy>,
     request_scope: Option<&crate::resource::RequestScope>,
-) -> io::Result<Box<dyn ReadWrite>> {
+) -> io::Result<(DeadlineStream, DeadlineStream)> {
     let mut stable_path = StableFastCgiPathProof::default();
     connect_with_proof(
         backend,
@@ -907,8 +920,8 @@ fn connect(
     )
 }
 
-trait ReadWrite: Read + Write {}
-impl<T: Read + Write> ReadWrite for T {}
+trait ReadWrite: Read + Write + Send {}
+impl<T: Read + Write + Send> ReadWrite for T {}
 
 struct DeadlineStream {
     inner: Box<dyn ReadWrite>,
@@ -1283,6 +1296,33 @@ fn send_request(
         ));
     }
     stream.write_all(&end)
+}
+
+fn exchange(
+    mut writer_stream: DeadlineStream,
+    mut reader_stream: DeadlineStream,
+    params: ValidatedFastCgiParams,
+    body: Box<dyn Read + Send + '_>,
+    body_is_empty: bool,
+    max_output: u64,
+    budget: Option<(
+        &std::sync::Arc<crate::resource::ResourceBudget>,
+        &crate::resource::ResourceContext,
+        u64,
+        u64,
+    )>,
+) -> io::Result<(Spool, Vec<u8>)> {
+    std::thread::scope(|threads| {
+        let sender = threads.spawn(move || {
+            let mut body = body;
+            send_request(&mut writer_stream, &params, &mut body, body_is_empty)
+        });
+        let received = read_response_with_budget(&mut reader_stream, max_output, budget);
+        sender
+            .join()
+            .map_err(|_| io::Error::other("FastCGI request writer panicked"))??;
+        received
+    })
 }
 
 enum Spool {
@@ -1775,7 +1815,7 @@ fn execute_inner(
     let _dynamic_lease = match base.cfg.resource_budget.try_dynamic_descriptors_in(
         resource_context,
         base.cfg.max_dynamic_requests,
-        1,
+        2,
     ) {
         Ok(lease) => lease,
         Err(e) => {
@@ -1825,7 +1865,7 @@ fn execute_inner(
         let timeout = base.cfg.timeout.max(Duration::from_secs(5));
         let policy = stable_policy_for(base.cfg, &target.backend)?;
         let mut stable_path = StableFastCgiPathProof::default();
-        let mut stream = connect_with_proof(
+        let (writer_stream, reader_stream) = connect_with_proof(
             &target.backend,
             &base.cfg.backend_identities,
             timeout,
@@ -1859,15 +1899,22 @@ fn execute_inner(
         } else {
             None
         };
-        if let Some(reader) = base.req.body_reader() {
-            let mut reader = reader?;
-            send_request(&mut stream, &params, &mut reader, base.req.body_len() == 0)?;
+        let body: Box<dyn Read + Send + '_> = if let Some(reader) = base.req.body_reader() {
+            Box::new(reader?)
         } else {
-            let mut reader = Cursor::new(base.req.body.as_slice());
-            send_request(&mut stream, &params, &mut reader, base.req.body_len() == 0)?;
-        }
-        let (spool, stderr) = read_response_with_budget(
-            &mut stream,
+            Box::new(Cursor::new(base.req.body.as_slice()))
+        };
+        // A responder may write STDOUT before it finishes consuming STDIN.
+        // Send and receive on independent handles of the same socket so
+        // neither direction waits for the other to drain its kernel buffer.
+        // The dynamic lease bounds the extra writer thread and both fds.
+        let body_is_empty = base.req.body_len() == 0;
+        let (spool, stderr) = exchange(
+            writer_stream,
+            reader_stream,
+            params,
+            body,
+            body_is_empty,
             base.cfg.max_fastcgi_output,
             Some((
                 &base.cfg.resource_budget,
@@ -2889,6 +2936,7 @@ mod tests {
                 .push(crate::config::ProxyPassRule {
                     prefix: prefix.into(),
                     backend: backend.into(),
+                    nginx_proxy_host: None,
                     sticky_cookie: None,
                     fail_on_status: Vec::new(),
                     route_order: order,
@@ -3222,6 +3270,76 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn exchange_drains_early_output_while_sending_stdin() {
+        let (client, mut backend) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        backend
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        backend
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut reply = Vec::new();
+            record(
+                &mut reply,
+                FCGI_STDOUT,
+                1,
+                b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\n",
+            );
+            for _ in 0..5 {
+                record(&mut reply, FCGI_STDOUT, 1, &vec![b'x'; 60_000]);
+            }
+            record(&mut reply, FCGI_END_REQUEST, 1, &[0; 8]);
+            backend.write_all(&reply).unwrap();
+            let mut body_bytes = 0usize;
+            loop {
+                let mut header = [0; 8];
+                backend.read_exact(&mut header).unwrap();
+                let len = u16::from_be_bytes([header[4], header[5]]) as usize;
+                let mut data = vec![0; len + header[6] as usize];
+                backend.read_exact(&mut data).unwrap();
+                if header[1] == FCGI_STDIN {
+                    if len == 0 {
+                        break;
+                    }
+                    body_bytes += len;
+                }
+            }
+            body_bytes
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let writer = DeadlineStream {
+            inner: Box::new(client.try_clone().unwrap()),
+            deadline,
+            scope: None,
+        };
+        let reader = DeadlineStream {
+            inner: Box::new(client),
+            deadline,
+            scope: None,
+        };
+        let params = build_params(&[(OsString::from("A"), OsString::from("B"))]).unwrap();
+        let (spool, _) = exchange(
+            writer,
+            reader,
+            params,
+            Box::new(Cursor::new(vec![b'y'; 1_000_000])),
+            false,
+            1_000_000,
+            None,
+        )
+        .unwrap();
+        assert!(spool.len() >= 300_000);
+        assert_eq!(peer.join().unwrap(), 1_000_000);
     }
 
     fn spool_from_bytes(data: &[u8]) -> Spool {

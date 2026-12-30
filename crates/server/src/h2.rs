@@ -588,6 +588,7 @@ fn project_h2_head(
     method: String,
     target: Vec<u8>,
     authority: Option<&str>,
+    https: bool,
     fields: &http::HeaderMap,
     request_line_limit: usize,
     field_count_limit: usize,
@@ -603,6 +604,7 @@ fn project_h2_head(
         httpd_rs_verified::h2_header_init(httpd_rs_verified::h2_settings().max_header_list as u64);
     let mut header_count = 0u64;
     let mut largest_field = 0u64;
+    let mut legacy_host: Option<&[u8]> = None;
     for (name, value) in fields.iter() {
         let field_len = name.as_str().len().saturating_add(value.as_bytes().len()) as u64;
         let Some(next) = httpd_rs_verified::h2_header_add(header_budget, field_len) else {
@@ -615,12 +617,41 @@ fn project_h2_head(
             return Err(bad(400, "connection-specific HTTP/2 header"));
         }
 
-        // :authority is authoritative. A legacy Host field still consumes
-        // the configured head budgets but cannot select a second identity.
+        // A legacy Host field consumes the head budget and must agree with
+        // :authority. Silently dropping a conflicting or malformed Host
+        // would give H2 a different authority policy from H1.
         if name.as_str() == "host" {
+            if legacy_host.replace(value.as_bytes()).is_some() {
+                return Err(bad(400, "duplicate HTTP/2 Host header"));
+            }
             continue;
         }
         headers.push_merged(name.as_str(), value.as_bytes());
+    }
+    let default_port = if https { 443 } else { 80 };
+    let parsed_authority = authority
+        .map(|value| {
+            crate::util::parse_http_authority(value.as_bytes(), default_port)
+                .ok_or_else(|| bad(400, "invalid HTTP/2 authority"))
+        })
+        .transpose()?;
+    if let Some(host) = legacy_host {
+        let parsed_host = crate::util::parse_http_authority(host, default_port)
+            .ok_or_else(|| bad(400, "invalid HTTP/2 Host header"))?;
+        if let Some(authority) = &parsed_authority {
+            if !httpd_rs_verified::authority_endpoint_equal(
+                parsed_host.0.as_bytes(),
+                parsed_host.1,
+                https,
+                authority.0.as_bytes(),
+                authority.1,
+                https,
+            ) {
+                return Err(bad(400, "conflicting HTTP/2 Host and authority"));
+            }
+        } else {
+            headers.push("host", host.to_vec());
+        }
     }
     if let Some(authority) = authority {
         let value = authority.as_bytes();
@@ -1662,6 +1693,7 @@ async fn handle_stream(
         method,
         target,
         uri.authority().map(|authority| authority.as_str()),
+        uri.scheme_str() == Some("https"),
         &parts.headers,
         cfg.limit_request_line,
         cfg.limit_request_fields,
@@ -2461,6 +2493,7 @@ pub(crate) fn differential_decode_request(
             parts.method.as_str().to_string(),
             target,
             parts.uri.authority().map(|authority| authority.as_str()),
+            parts.uri.scheme_str() == Some("https"),
             &parts.headers,
             cfg.limit_request_line,
             cfg.limit_request_fields,
@@ -3079,6 +3112,36 @@ mod tests {
     use std::fs::{self, File};
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn legacy_host_must_be_unique_valid_and_equal_to_authority() {
+        let check = |fields: &http::HeaderMap| {
+            project_h2_head(
+                "GET".into(),
+                b"/x".to_vec(),
+                Some("example.test"),
+                true,
+                fields,
+                8190,
+                100,
+                8190,
+            )
+        };
+        let mut fields = http::HeaderMap::new();
+        fields.append("host", http::HeaderValue::from_static("Example.Test:443"));
+        assert_eq!(
+            check(&fields).ok().unwrap().request.header("host"),
+            Some(b"example.test".as_slice())
+        );
+        fields.append("host", http::HeaderValue::from_static("example.test"));
+        assert_eq!(check(&fields).err().unwrap().status, 400);
+        fields.clear();
+        fields.append("host", http::HeaderValue::from_static("other.test"));
+        assert_eq!(check(&fields).err().unwrap().status, 400);
+        fields.clear();
+        fields.append("host", http::HeaderValue::from_static("bad host"));
+        assert_eq!(check(&fields).err().unwrap().status, 400);
+    }
 
     fn test_config_with_upstream(
         name: &str,
@@ -4545,7 +4608,7 @@ mod tests {
         let request = http::Request::builder()
             .method("GET")
             .uri("https://localhost/file.txt?x=1")
-            .header("host", "ignored.example")
+            .header("host", "localhost")
             .body(())
             .unwrap();
         let (status, body, reset) = round_trip(cfg.clone(), logger.clone(), request, &[]).await;
@@ -4823,12 +4886,12 @@ mod tests {
         let request = http::Request::builder()
             .method("GET")
             .uri("https://198.51.100.1/file.txt")
-            // HTTP/2 canonicalization intentionally ignores this legacy
-            // field in favor of :authority. Admission must do likewise.
+            // A second Host identity is rejected before RemoteIPHeader can
+            // consume either value.
             .header("host", "203.0.113.1")
             .body(())
             .unwrap();
-        assert_eq!(round_trip(cfg, logger, request, &[]).await.0, 200);
+        assert_eq!(round_trip(cfg, logger, request, &[]).await.0, 400);
         fs::remove_dir_all(dir).unwrap();
     }
 

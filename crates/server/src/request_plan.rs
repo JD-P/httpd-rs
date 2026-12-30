@@ -1208,14 +1208,10 @@ pub fn apply_conditionals_with_file_name(
     fname: &str,
 ) {
     let docroot = cfg.documentation_root_for(vhost);
-    for source in crate::verified::condition_source_plan_exec() {
-        let conditionals = match source {
-            crate::verified::ConditionSource::Config => config_conditionals,
-            crate::verified::ConditionSource::Access => access_conditionals,
-        };
-        // Apache's <If>/<ElseIf>/<Else> chain state is local to its source
-        // stream; an access-file chain cannot continue a main-config chain.
-        let mut state = std::collections::HashMap::new();
+    // The policy walk has already interleaved and rebased these chains by
+    // their source file. A single state map now follows the canonical order.
+    let mut state = std::collections::HashMap::new();
+    for conditionals in [config_conditionals, access_conditionals] {
         crate::config::apply_deferred_req(
             scope,
             conditionals,

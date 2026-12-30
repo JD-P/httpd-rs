@@ -702,19 +702,58 @@ fn cmp(left: &Value, op: &str, right: &Value) -> bool {
     let Some(kind) = compare_op(op) else {
         return false;
     };
-    let numeric = matches!(op, "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge")
-        && left.int().is_some()
-        && right.int().is_some();
-    if numeric {
+    if matches!(op, "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge") {
         return httpd_rs_verified::expr_compare_ints(
             kind,
-            left.int().unwrap_or_default(),
-            right.int().unwrap_or_default(),
+            apache_numeric_value(left),
+            apache_numeric_value(right),
         );
     }
     let a = left.bytes();
     let b = right.bytes();
     httpd_rs_verified::expr_compare_strs(kind, &a, &b)
+}
+
+/// `ap_expr` numeric operators use APR's decimal conversion: leading ASCII
+/// whitespace and a sign are accepted, parsing stops at the first non-digit,
+/// and a string without digits becomes zero. Never compare such values as
+/// strings: `"false" -gt 0` would otherwise grant authorization.
+fn apache_numeric_value(value: &Value) -> i64 {
+    match value {
+        Value::Int(number) => return *number,
+        Value::Bool(boolean) => return i64::from(*boolean),
+        _ => {}
+    }
+    let bytes = value.bytes();
+    let mut input = bytes.as_slice();
+    while input.first().is_some_and(u8::is_ascii_whitespace) {
+        input = &input[1..];
+    }
+    let negative = match input.first() {
+        Some(b'+') => {
+            input = &input[1..];
+            false
+        }
+        Some(b'-') => {
+            input = &input[1..];
+            true
+        }
+        _ => false,
+    };
+    let mut magnitude = 0u64;
+    for &digit in input {
+        if !digit.is_ascii_digit() {
+            break;
+        }
+        magnitude = magnitude
+            .saturating_mul(10)
+            .saturating_add(u64::from(digit - b'0'));
+    }
+    if negative {
+        -(magnitude.min((i64::MAX as u64) + 1) as i128) as i64
+    } else {
+        magnitude.min(i64::MAX as u64) as i64
+    }
 }
 
 /// Resolve an expression file argument beneath the document root.  `.htaccess`
@@ -897,6 +936,14 @@ impl Expr {
             ),
             Expr::FileTest(op, e) => {
                 let raw = e.eval_budgeted(ctx, budget)?.string();
+                if op == "-R" {
+                    let (net, bits) = crate::config::parse_ip_net(&raw)
+                        .ok_or_else(|| "invalid IP network in -R expression".to_string())?;
+                    return Ok(Value::Bool(crate::access::ip_in_net(ctx.peer, net, bits)));
+                }
+                if matches!(op.as_str(), "-F" | "-U") {
+                    return Err("URL subrequest tests -F and -U are unsupported".into());
+                }
                 // File tests are a metadata oracle too. Inspect only the
                 // descriptor returned by the confined mapping-root walk; a
                 // post-canonicalization pathname stat can race outside it.
@@ -908,14 +955,8 @@ impl Expr {
                 Value::Bool(match op.as_str() {
                     "-f" => meta.as_ref().is_some_and(|m| m.is_file()),
                     "-d" => meta.as_ref().is_some_and(|m| m.is_dir()),
-                    "-e" | "-F" | "-U" => meta.is_some(),
+                    "-e" => meta.is_some(),
                     "-s" => meta.as_ref().is_some_and(|m| m.is_file() && m.len() > 0),
-                    "-R" => {
-                        let spec = e.eval_budgeted(ctx, budget)?.string();
-                        crate::config::parse_ip_net(&spec)
-                            .map(|(net, bits)| crate::access::ip_in_net(ctx.peer, net, bits))
-                            .unwrap_or(false)
-                    }
                     _ => false,
                 })
             }
@@ -928,7 +969,7 @@ impl Expr {
                 let spec = r.eval_budgeted(ctx, budget)?.string();
                 let matched = crate::config::parse_ip_net(&spec)
                     .map(|(net, bits)| crate::access::ip_in_net(ip, net, bits))
-                    .unwrap_or(false);
+                    .ok_or_else(|| "invalid IP network in -ipmatch expression".to_string())?;
                 Value::Bool(matched != *negate)
             }
             Expr::StrMatch(l, r, nocase, path_mode) => {
@@ -1332,7 +1373,10 @@ impl<'a> Parser<'a> {
             while self.pos < self.input.len() && self.input.as_bytes()[self.pos].is_ascii_digit() {
                 self.advance(1);
             }
-            return Ok(Expr::Int(self.input[start..self.pos].parse().unwrap_or(0)));
+            let value = self.input[start..self.pos]
+                .parse()
+                .map_err(|_| "integer literal is out of range")?;
+            return Ok(Expr::Int(value));
         }
         let w = self.word();
         if w.is_empty() {
@@ -1393,7 +1437,10 @@ impl<'a> Parser<'a> {
                     self.advance(1);
                 }
                 let op = &self.input[start..self.pos];
-                if matches!(op, "f" | "d" | "e" | "s" | "F" | "U" | "R") {
+                if matches!(op, "F" | "U") {
+                    return Err("URL subrequest tests -F and -U are unsupported".into());
+                }
+                if matches!(op, "f" | "d" | "e" | "s" | "R") {
                     return Ok(Expr::FileTest(format!("-{op}"), Box::new(self.primary()?)));
                 }
                 if op == "n" || op == "z" {
@@ -1470,6 +1517,7 @@ impl<'a> Parser<'a> {
                         if self.take(b'}') {
                             break;
                         }
+                        return Err("expected ',' or '}' in -in list".into());
                     }
                     return Ok(Expr::In(Box::new(left), list));
                 }
@@ -1688,6 +1736,37 @@ mod tests {
     }
 
     #[test]
+    fn numeric_operators_never_fall_back_to_lexical_comparison() {
+        assert!(!cmp(&Value::Str("2x".into()), "-ge", &Value::Int(100)));
+        assert!(!cmp(&Value::Str("false".into()), "-gt", &Value::Int(0)));
+        assert!(cmp(&Value::Str("2x".into()), "-eq", &Value::Int(2)));
+        assert_eq!(
+            apache_numeric_value(&Value::Str("-9223372036854775809".into())),
+            i64::MIN
+        );
+        assert!(parse("9223372036854775808").is_err());
+    }
+
+    #[test]
+    fn malformed_ip_networks_fail_closed_even_under_negation() {
+        for source in [
+            "!('127.0.0.1' -ipmatch 'not-a-network')",
+            "!(-R 'not-a-network')",
+        ] {
+            let expr = parse(source).unwrap();
+            let req = req();
+            let mut ctx = Context::new(
+                &req,
+                &[],
+                "127.0.0.1".parse().unwrap(),
+                Path::new("/tmp"),
+                "/",
+            );
+            assert!(expr.eval(&mut ctx).is_err(), "{source}");
+        }
+    }
+
+    #[test]
     fn query_string_variable_uses_the_current_request_query() {
         let mut r = req();
         r.query = b"a=1".to_vec();
@@ -1748,14 +1827,14 @@ mod tests {
             "-e '/etc/passwd'",
             "-s '/etc/passwd'",
             "-d '/etc'",
-            "-F '/etc/passwd'",
-            "-U '/etc/passwd'",
         ] {
             assert!(
                 !parse(expr).unwrap().eval(&mut c).unwrap().truthy(),
                 "{expr}"
             );
         }
+        assert!(parse("-F '/etc/passwd'").is_err());
+        assert!(parse("-U '/etc/passwd'").is_err());
         let outside_file = dir.with_file_name(format!("vp-expr-outside-{}", std::process::id()));
         std::fs::write(&outside_file, "outside").unwrap();
         std::os::unix::fs::symlink(&outside_file, dir.join("escape")).unwrap();
@@ -2056,6 +2135,7 @@ mod tests {
         assert!(parse("'a\\nb\\rc\\td\\xe'").is_ok());
         assert!(parse("%{nested{brace}}").is_ok());
         assert!(parse("'a' -in { 'b', 'c' }").is_ok());
+        assert!(parse("'a' -in { 'a' 'b' }").is_err());
         assert!(parse("'a' -in { }").is_ok());
         assert!(parse("{ }").is_ok());
         assert!(parse("{ 'a', }").is_ok());

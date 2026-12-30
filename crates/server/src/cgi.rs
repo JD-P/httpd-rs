@@ -246,7 +246,22 @@ pub(crate) fn reserved_cgi_env(name: &str) -> bool {
             | "CONTENT_LENGTH"
             | "REDIRECT_STATUS"
             | "HTTPS"
+            | "PATH"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "SHELLOPTS"
+            | "BASHOPTS"
+            | "CDPATH"
+            | "GCONV_PATH"
+            | "PYTHONPATH"
+            | "PYTHONHOME"
+            | "PERL5LIB"
+            | "RUBYOPT"
+            | "NODE_OPTIONS"
     ) || name.starts_with("HTTP_")
+        || name.starts_with("LD_")
+        || name.starts_with("DYLD_")
 }
 
 pub(crate) fn build_env(ctx: &CgiContext) -> Vec<(OsString, OsString)> {
@@ -328,6 +343,15 @@ pub(crate) fn build_env(ctx: &CgiContext) -> Vec<(OsString, OsString)> {
             name,
             "content-type" | "content-length" | "connection" | "proxy"
         ) || (name == "authorization" && !ctx.pass_authorization)
+        {
+            continue;
+        }
+        // CGI's hyphen-to-underscore conversion is not injective. A raw
+        // underscore header can otherwise replace the environment value of a
+        // distinct hyphenated header after authorization inspected the latter.
+        if !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         {
             continue;
         }
@@ -982,7 +1006,7 @@ pub fn worker_main(
 }
 
 fn stream_from_fd(fd: i32) -> Option<UnixStream> {
-    httpd_rs_os::duplicate_inherited_unix_stream(fd).ok()
+    httpd_rs_os::duplicate_worker_control_stream(fd).ok()
 }
 
 fn worker_request(stream: &mut UnixStream) -> Result<bool, String> {
@@ -1706,6 +1730,9 @@ pub(crate) fn parse_cgi_response(data: &[u8], version: Version) -> Result<Respon
             saw_location = true;
             location = Some(value.to_vec());
         }
+        if lname == "content-type" && headers.contains("content-type") {
+            return Err(());
+        }
         headers.push(&lname, value.to_vec());
     }
     let framing_nominated = connection_tokens.iter().any(|token| {
@@ -1738,6 +1765,12 @@ pub(crate) fn parse_cgi_response(data: &[u8], version: Version) -> Result<Respon
     }
     if let Some(loc) = location {
         if !saw_status {
+            // CGI's local redirect form requires a new authorized internal
+            // request. Until that projection is represented, never expose
+            // its internal target as a client-visible 302 Location.
+            if loc.starts_with(b"/") {
+                return Err(());
+            }
             status = 302;
         }
         headers.insert("location", loc);
@@ -2016,6 +2049,9 @@ mod tests {
             ("REQUEST_METHOD".into(), b"POST".to_vec()),
             ("HTTP_HOST".into(), b"evil.test".to_vec()),
             ("SCRIPT_FILENAME".into(), b"/etc/passwd".to_vec()),
+            ("PATH".into(), b"/tmp/attacker".to_vec()),
+            ("LD_PRELOAD".into(), b"/tmp/attacker.so".to_vec()),
+            ("BASH_ENV".into(), b"/tmp/attacker.sh".to_vec()),
             ("CUSTOM_VALUE".into(), b"ok".to_vec()),
         ];
         let ctx = CgiContext {
@@ -2057,6 +2093,9 @@ mod tests {
             dir.join("cgi-bin/env.sh").to_string_lossy()
         );
         assert_eq!(get("CUSTOM_VALUE"), "ok");
+        assert_eq!(get("PATH"), "/usr/local/bin:/usr/bin:/bin");
+        assert!(!env.iter().any(|(name, _)| name == "LD_PRELOAD"));
+        assert!(!env.iter().any(|(name, _)| name == "BASH_ENV"));
         assert_eq!(
             env.iter()
                 .find(|(key, _)| key == "QUERY_STRING")
@@ -2647,6 +2686,8 @@ mod tests {
         req.headers.push("Content-Length", "4");
         req.headers.push("X-Octets", vec![0x80, 0xff, b'x']);
         req.headers.push("X-Nul", vec![b'a', 0, b'b']);
+        req.headers.push("X-Role", "public");
+        req.headers.push("X_Role", "admin");
         let mut ctx = test_ctx(&cfg, &req, &dir, Path::new("hello.sh"), None);
         let env = build_env(&ctx);
         assert!(!env.iter().any(|(name, _)| name == "HTTP_AUTHORIZATION"));
@@ -2659,6 +2700,13 @@ mod tests {
             name == "HTTP_X_OCTETS" && value.as_os_str().as_bytes() == [0x80, 0xff, b'x']
         }));
         assert!(!env.iter().any(|(name, _)| name == "HTTP_X_NUL"));
+        assert_eq!(
+            env.iter()
+                .filter(|(name, _)| name == "HTTP_X_ROLE")
+                .map(|(_, value)| value.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["public"],
+        );
         ctx.pass_authorization = true;
         let env = build_env(&ctx);
         assert!(env.iter().any(|(name, value)| {
@@ -2724,6 +2772,8 @@ mod tests {
             b"Status: nope\r\n\r\n",
             b"Status: 200 OK\r\nStatus: 201 Created\r\n\r\n",
             b"Location: /one\r\nLocation: /two\r\n\r\n",
+            b"Location: /internal/page.txt\r\n\r\n",
+            b"Content-Type: text/plain\r\nContent-Type: text/html\r\n\r\n",
             b"Connection: X-Hop,,close\r\nX-Hop: value\r\n\r\n",
             b"Connection: Status\r\nStatus: 200 OK\r\n\r\n",
             b"MissingColon\r\n\r\n",
@@ -2772,7 +2822,11 @@ mod tests {
         .unwrap();
         assert!(ordinary_connection.shared_cache_eligible());
 
-        let location = parse_cgi_response(b"Location: /next\r\n\r\n", Version::Http11).unwrap();
+        let location = parse_cgi_response(
+            b"Status: 302 Found\r\nLocation: /next\r\n\r\n",
+            Version::Http11,
+        )
+        .unwrap();
         assert_eq!(location.status, 302);
         assert_eq!(response_header(&location, "location"), Some(&b"/next"[..]));
 

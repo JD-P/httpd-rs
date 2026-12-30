@@ -1833,6 +1833,7 @@ mod final_policy_tests {
         let pass = |backend: &str, order| crate::config::ProxyPassRule {
             prefix: "/same".into(),
             backend: backend.into(),
+            nginx_proxy_host: None,
             sticky_cookie: None,
             fail_on_status: Vec::new(),
             route_order: order,

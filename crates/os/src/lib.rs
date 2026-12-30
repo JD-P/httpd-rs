@@ -658,7 +658,7 @@ pub fn bind_tcp_listener(address: SocketAddr, backlog: i32) -> io::Result<TcpLis
 
 pub fn reverse_dns(address: IpAddr) -> io::Result<String> {
     let address = SocketAddr::new(address, 0);
-    let mut host = [0i8; libc::NI_MAXHOST as usize];
+    let mut host = [0 as libc::c_char; libc::NI_MAXHOST as usize];
     let result = match address {
         SocketAddr::V4(value) => {
             let native = libc::sockaddr_in {
@@ -991,13 +991,9 @@ pub fn create_session() -> io::Result<Pid> {
 /// Duplicates an inherited Unix stream descriptor without claiming ownership
 /// of the caller's descriptor.
 ///
-/// The inherited descriptor remains open in this process and is marked
-/// close-on-exec. The returned stream exclusively owns a fresh close-on-exec
-/// duplicate, so callers may safely retain an existing Rust owner for `fd`.
+/// The inherited descriptor remains untouched and open in this process. The
+/// returned stream exclusively owns a fresh close-on-exec duplicate.
 pub fn duplicate_inherited_unix_stream(fd: RawFd) -> io::Result<UnixStream> {
-    // Validate the untrusted argv-provided number and prevent the inherited
-    // descriptor itself from reaching a subsequently exec'd CGI program.
-    set_cloexec_raw(fd, true)?;
     // SAFETY[OS090]: F_DUPFD_CLOEXEC consumes only scalar descriptor values;
     // on success it returns a fresh descriptor not owned by any Rust value.
     let minimum = FIRST_NONSTANDARD_FD as i32;
@@ -1009,6 +1005,15 @@ pub fn duplicate_inherited_unix_stream(fd: RawFd) -> io::Result<UnixStream> {
     // ownership is transferred exactly once into OwnedFd.
     let duplicate = unsafe { OwnedFd::from_raw_fd(duplicate) };
     Ok(UnixStream::from(duplicate))
+}
+
+/// Give a freshly exec'd worker an owned copy of its inherited control socket.
+/// The original stays in the worker process but cannot pass to a CGI child.
+/// Duplication avoids assuming unique ownership of a raw descriptor.
+pub fn duplicate_worker_control_stream(fd: RawFd) -> io::Result<UnixStream> {
+    let stream = duplicate_inherited_unix_stream(fd)?;
+    set_cloexec_raw(fd, true)?;
+    Ok(stream)
 }
 
 pub fn daemonize() -> io::Result<()> {
@@ -1184,6 +1189,7 @@ pub fn install_broker_seccomp() -> io::Result<()> {
         libc::SYS_recvfrom,
         libc::SYS_sendto,
         libc::SYS_close,
+        #[cfg(target_arch = "x86_64")]
         libc::SYS_open,
         libc::SYS_openat,
         libc::SYS_openat2,
@@ -1259,10 +1265,22 @@ mod tests {
 
         let (original, _peer) = UnixStream::pair().unwrap();
         let original_fd = original.as_raw_fd();
+        set_cloexec(original.as_fd(), false).unwrap();
         let duplicate = duplicate_inherited_unix_stream(original_fd).unwrap();
         assert_ne!(duplicate.as_raw_fd(), original_fd);
+        assert_eq!(
+            unsafe { libc::fcntl(original_fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
+        );
         drop(duplicate);
-        set_cloexec(original.as_fd(), false).unwrap();
+        let worker_copy = duplicate_worker_control_stream(original_fd).unwrap();
+        assert_ne!(worker_copy.as_raw_fd(), original_fd);
+        assert_ne!(
+            unsafe { libc::fcntl(original_fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
+        );
+        drop(worker_copy);
+        set_cloexec(original.as_fd(), true).unwrap();
     }
 
     #[test]

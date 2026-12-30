@@ -15294,48 +15294,14 @@ pub enum AccessStep {
     FilesAccess { depth: usize },
     DirectoryMatchFiles,
     ConfigLocation,
-    ConfigConditions,
-    AccessConditions,
-}
-
-/// Provenance order for the deferred condition phase. Configuration
-/// conditions run before access-file conditions, with independent chain
-/// state for the two sources.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ConditionSource {
-    Config,
-    Access,
-}
-
-pub open spec fn condition_source_plan() -> Seq<ConditionSource> {
-    seq![ConditionSource::Config, ConditionSource::Access]
-}
-
-pub fn condition_source_plan_exec() -> (out: Vec<ConditionSource>)
-    ensures out@ == condition_source_plan(),
-{
-    let mut out = Vec::new();
-    out.push(ConditionSource::Config);
-    out.push(ConditionSource::Access);
-    out
-}
-
-pub proof fn condition_source_plan_matches_access_tail()
-    ensures
-        condition_source_plan().len() == 2,
-        condition_source_plan()[0] == ConditionSource::Config,
-        condition_source_plan()[1] == ConditionSource::Access,
-        access_tail()[2] == AccessStep::ConfigConditions,
-        access_tail()[3] == AccessStep::AccessConditions,
-{
+    DeferredConditions,
 }
 
 pub open spec fn access_tail() -> Seq<AccessStep> {
     seq![
         AccessStep::DirectoryMatchFiles,
         AccessStep::ConfigLocation,
-        AccessStep::ConfigConditions,
-        AccessStep::AccessConditions,
+        AccessStep::DeferredConditions,
     ]
 }
 
@@ -15469,8 +15435,7 @@ pub fn access_plan_exec(present: &[bool]) -> (out: Vec<AccessStep>)
     out.append(&mut files);
     out.push(AccessStep::DirectoryMatchFiles);
     out.push(AccessStep::ConfigLocation);
-    out.push(AccessStep::ConfigConditions);
-    out.push(AccessStep::AccessConditions);
+    out.push(AccessStep::DeferredConditions);
     out
 }
 
@@ -15487,9 +15452,9 @@ pub proof fn access_plan_interleaves(present: Seq<bool>)
             ]
             + access_files_plan(present)
             + access_tail(),
-        access_tail().len() == 4,
+        access_tail().len() == 3,
 {
-    assert(access_tail().len() == 4);
+    assert(access_tail().len() == 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -25498,9 +25463,11 @@ pub open spec fn nginx_ir_operation_arg_spec(op: NginxIrOperation, args: u64) ->
         NginxIrOperation::ResponseSemantics | NginxIrOperation::ResetResponseHeaders => args == 0,
         NginxIrOperation::Capability | NginxIrOperation::Alias
             | NginxIrOperation::TryFiles | NginxIrOperation::ErrorDocument
-            | NginxIrOperation::RouteProxyPass | NginxIrOperation::RouteProxyReverse
+            | NginxIrOperation::RouteProxyReverse
             | NginxIrOperation::ProxyHeader => args == 2,
-        NginxIrOperation::FastCgiParam => 2 <= args && args <= 3,
+        NginxIrOperation::FastCgiParam | NginxIrOperation::RouteProxyPass => {
+            2 <= args && args <= 3
+        }
         NginxIrOperation::Return => args == 3,
         NginxIrOperation::ResponseHeader => 3 <= args && args <= 4,
         NginxIrOperation::Protocols | NginxIrOperation::AccessLog => 1 <= args && args <= 2,
@@ -25526,9 +25493,11 @@ pub fn nginx_ir_operation_arg_admit(
         NginxIrOperation::ResponseSemantics | NginxIrOperation::ResetResponseHeaders => args == 0,
         NginxIrOperation::Capability | NginxIrOperation::Alias
             | NginxIrOperation::TryFiles | NginxIrOperation::ErrorDocument
-            | NginxIrOperation::RouteProxyPass | NginxIrOperation::RouteProxyReverse
+            | NginxIrOperation::RouteProxyReverse
             | NginxIrOperation::ProxyHeader => args == 2,
-        NginxIrOperation::FastCgiParam => 2 <= args && args <= 3,
+        NginxIrOperation::FastCgiParam | NginxIrOperation::RouteProxyPass => {
+            2 <= args && args <= 3
+        }
         NginxIrOperation::Return => args == 3,
         NginxIrOperation::ResponseHeader => 3 <= args && args <= 4,
         NginxIrOperation::Protocols | NginxIrOperation::AccessLog => 1 <= args && args <= 2,
@@ -27049,6 +27018,32 @@ pub fn alias_prefix_remainder_refined(
         || url@[alias@.len() as int] != b'/');
     assert(alias_prefix_remainder_spec(alias@, url@).is_none());
     None
+}
+
+/// nginx location prefixes match raw normalized URI bytes. The selected
+/// location's alias must use the same prefix rule as route selection; applying
+/// Apache's component boundary here could fall through to DocumentRoot.
+pub fn nginx_alias_prefix_remainder_refined(
+    alias: &[u8],
+    url: &[u8],
+) -> (result: Option<(usize, AliasPrefixRefinement)>)
+    ensures match result {
+        Some((start, certificate)) => {
+            &&& byte_prefix_spec(url@, alias@)
+            &&& start <= url.len()
+            &&& certificate.alias_len_spec() == alias.len()
+            &&& certificate.subject_len_spec() == url.len()
+            &&& certificate.relative_start_spec() == start
+            &&& certificate.complete_spec()
+        }
+        None => !byte_prefix_spec(url@, alias@),
+    },
+{
+    if byte_prefix(url, alias) {
+        Some(alias_prefix_refinement(alias.len(), url, alias.len()))
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

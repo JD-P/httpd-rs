@@ -648,6 +648,8 @@ pub struct Target {
     backend: HttpBackend,
     path: String,
     suffix: String,
+    /// The source nginx proxy_pass authority, distinct from a selected member.
+    nginx_proxy_host: Option<String>,
     reverse: Vec<ProxyReverseRule>,
     balancer: Option<String>,
     fail_on_status: Vec<u16>,
@@ -1290,16 +1292,28 @@ fn resolve_backend(
     suffix: &str,
     req: Option<&Request>,
     sticky_override: Option<&str>,
+    nginx_raw_prefix: bool,
 ) -> Option<(HttpBackend, String)> {
     if let Some((name, configured_path)) = balancer_reference(raw) {
         let balancer = cfg.balancers.iter().find(|b| b.name == name)?;
         let backend = next_balancer_member(cfg.generation, balancer, req, None, sticky_override)?;
-        let projected = join_path(&backend.base, configured_path);
-        let path = join_path(&projected, suffix);
+        let path = if nginx_raw_prefix {
+            // nginx concatenates the replacement URI and the unmatched
+            // location suffix byte-for-byte, including a trailing slash (or
+            // its absence) in a named upstream's proxy_pass URI.
+            format!("{}{}{}", backend.base, configured_path, suffix)
+        } else {
+            let projected = join_path(&backend.base, configured_path);
+            join_path(&projected, suffix)
+        };
         return Some((backend, path));
     }
     let backend = parse_http_url(raw)?;
-    let path = join_path(&backend.base, suffix);
+    let path = if nginx_raw_prefix {
+        format!("{}{suffix}", backend.base)
+    } else {
+        join_path(&backend.base, suffix)
+    };
     Some((backend, path))
 }
 
@@ -1322,12 +1336,20 @@ fn prefix_suffix<'a>(prefix: &str, path: &'a str) -> Option<&'a str> {
     crate::util::route_prefix_suffix(prefix, path)
 }
 
+fn route_suffix<'a>(nginx: bool, prefix: &str, path: &'a str) -> Option<&'a str> {
+    if nginx {
+        path.strip_prefix(prefix)
+    } else {
+        prefix_suffix(prefix, path)
+    }
+}
+
 /// Resolve an absolute URL produced by `RewriteRule ... [P]`.  The query
 /// string is handled by the caller (it is forwarded separately from the
 /// request), so only the path portion belongs in `Target`.
 pub fn target_from_url(cfg: &Config, scope: &Scope, url: &str, req: &Request) -> Option<Target> {
     let path_part = url.split_once('?').map(|(p, _)| p).unwrap_or(url);
-    let (backend, path) = resolve_backend(cfg, path_part, "", Some(req), None)?;
+    let (backend, path) = resolve_backend(cfg, path_part, "", Some(req), None, false)?;
     let balancer = balancer_reference(path_part).map(|(name, _)| name.to_string());
     let fail_on_status = balancer
         .as_ref()
@@ -1338,6 +1360,7 @@ pub fn target_from_url(cfg: &Config, scope: &Scope, url: &str, req: &Request) ->
     Some(Target {
         path,
         suffix: String::new(),
+        nginx_proxy_host: None,
         backend,
         reverse: scope.proxy_policy.proxy_reverses.clone(),
         balancer,
@@ -1353,21 +1376,23 @@ pub fn target_from_url(cfg: &Config, scope: &Scope, url: &str, req: &Request) ->
 /// than accidentally falling through to a document-root 404.
 pub fn balancer_unavailable(cfg: &Config, scope: &Scope, url_path: &str) -> bool {
     for rule in &scope.proxy_policy.proxy_passes {
-        if prefix_suffix(&rule.prefix, url_path).is_none() {
+        if route_suffix(cfg.route_program.is_nginx(), &rule.prefix, url_path).is_none() {
             continue;
         }
         if rule.backend.trim_start().starts_with("balancer://")
-            && resolve_backend(cfg, &rule.backend, "", None, None).is_none()
+            && resolve_backend(cfg, &rule.backend, "", None, None, false).is_none()
         {
             return true;
         }
     }
     for rule in &scope.proxy_policy.proxy_rules {
-        if !rule.pattern.is_match(url_path.as_bytes()) {
-            continue;
+        match rule.pattern.is_match(url_path.as_bytes()) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => return true,
         }
         if rule.backend.trim_start().starts_with("balancer://")
-            && resolve_backend(cfg, &rule.backend, "", None, None).is_none()
+            && resolve_backend(cfg, &rule.backend, "", None, None, false).is_none()
         {
             return true;
         }
@@ -1382,16 +1407,17 @@ pub fn match_target(cfg: &Config, scope: &Scope, url_path: &str) -> Option<Targe
 /// True when the URL matches a configured proxy route, without selecting a
 /// backend or advancing balancer state.
 pub fn matches_route(scope: &Scope, url_path: &str) -> bool {
+    let nginx = scope.merge_source() == httpd_rs_verified::ConfigIrSource::Nginx;
     scope
         .proxy_policy
         .proxy_passes
         .iter()
-        .any(|rule| prefix_suffix(&rule.prefix, url_path).is_some())
+        .any(|rule| route_suffix(nginx, &rule.prefix, url_path).is_some())
         || scope
             .proxy_policy
             .proxy_rules
             .iter()
-            .any(|rule| rule.pattern.is_match(url_path.as_bytes()))
+            .any(|rule| rule.pattern.is_match(url_path.as_bytes()).unwrap_or(true))
 }
 
 /// Request-metered route predicate for policy/cache paths that must classify
@@ -1401,13 +1427,14 @@ pub(crate) fn matches_route_req(
     url_path: &str,
     req: &Request,
 ) -> Result<bool, &'static str> {
+    let nginx = scope.merge_source() == httpd_rs_verified::ConfigIrSource::Nginx;
     for rule in &scope.proxy_policy.proxy_passes {
         req.charge_policy_work(
             (rule.prefix.len() as u64)
                 .saturating_add(url_path.len() as u64)
                 .saturating_add(1),
         )?;
-        if prefix_suffix(&rule.prefix, url_path).is_some() {
+        if route_suffix(nginx, &rule.prefix, url_path).is_some() {
             return Ok(true);
         }
     }
@@ -1417,7 +1444,7 @@ pub(crate) fn matches_route_req(
                 .saturating_add(url_path.len() as u64)
                 .saturating_add(1),
         )?;
-        if rule.pattern.is_match(url_path.as_bytes()) {
+        if rule.pattern.is_match(url_path.as_bytes())? {
             return Ok(true);
         }
     }
@@ -1442,7 +1469,8 @@ pub fn match_target_req(
         }) {
             return None;
         }
-        let Some(suffix) = prefix_suffix(&rule.prefix, url_path) else {
+        let nginx_raw_prefix = cfg.route_program.is_nginx();
+        let Some(suffix) = route_suffix(nginx_raw_prefix, &rule.prefix, url_path) else {
             continue;
         };
         let Some((backend, path)) = resolve_backend(
@@ -1451,6 +1479,7 @@ pub fn match_target_req(
             suffix,
             req,
             rule.sticky_cookie.as_deref(),
+            nginx_raw_prefix,
         ) else {
             continue;
         };
@@ -1462,14 +1491,22 @@ pub fn match_target_req(
                 .map(|b| b.fail_on_status.clone())
                 .unwrap_or_default();
             let proxy_url = canonical_proxy_url(&backend, &path);
-            let logical_url = format!(
-                "{}/{}",
-                rule.backend.trim_end_matches('/'),
-                suffix.trim_start_matches('/')
-            );
+            let logical_url = if nginx_raw_prefix {
+                match balancer.as_deref() {
+                    Some(name) => format!("balancer://{name}{path}"),
+                    None => proxy_url.clone(),
+                }
+            } else {
+                format!(
+                    "{}/{}",
+                    rule.backend.trim_end_matches('/'),
+                    suffix.trim_start_matches('/')
+                )
+            };
             let candidate = Target {
                 path,
                 suffix: suffix.to_string(),
+                nginx_proxy_host: rule.nginx_proxy_host.clone(),
                 backend,
                 reverse: scope.proxy_policy.proxy_reverses.clone(),
                 balancer,
@@ -1498,8 +1535,15 @@ pub fn match_target_req(
         }) {
             return None;
         }
-        let Some(caps) = rule.pattern.captures(url_path.as_bytes()) else {
-            continue;
+        let caps = match rule.pattern.captures(url_path.as_bytes()) {
+            Ok(Some(caps)) => caps,
+            Ok(None) => continue,
+            Err(_) => {
+                if let Some(req) = req {
+                    let _ = req.charge_policy_work(u64::MAX);
+                }
+                return None;
+            }
         };
         let captured = caps
             .get(1)
@@ -1521,9 +1565,14 @@ pub fn match_target_req(
                 return None;
             }
         }
-        if let Some((backend, path)) =
-            resolve_backend(cfg, &raw, if replaces { "" } else { captured }, req, None)
-        {
+        if let Some((backend, path)) = resolve_backend(
+            cfg,
+            &raw,
+            if replaces { "" } else { captured },
+            req,
+            None,
+            false,
+        ) {
             let path = if replaces {
                 parse_http_url(&path).map(|b| b.base).unwrap_or(path)
             } else {
@@ -1543,6 +1592,7 @@ pub fn match_target_req(
                 } else {
                     captured.to_string()
                 },
+                nginx_proxy_host: None,
                 backend,
                 reverse: scope.proxy_policy.proxy_reverses.clone(),
                 balancer,
@@ -1808,7 +1858,7 @@ fn evaluated_proxy_headers(
     https: bool,
     authority: &str,
     configured_server_name: &str,
-    backend_authority: &str,
+    proxy_host: &str,
 ) -> std::io::Result<Vec<(String, Vec<u8>)>> {
     let Some(transforms) = scope.proxy_policy.request_headers.as_ref() else {
         return Ok(Vec::new());
@@ -1830,7 +1880,7 @@ fn evaluated_proxy_headers(
                     return Some(canonical_path.as_bytes().to_vec());
                 }
                 if matches!(variable, crate::config_ir::ValueVariable::ProxyHost) {
-                    return Some(backend_authority.as_bytes().to_vec());
+                    return Some(proxy_host.as_bytes().to_vec());
                 }
                 crate::config_ir::request_value(
                     variable,
@@ -3340,6 +3390,10 @@ where
         ));
     }
     let backend_authority = format!("{}:{}", target.backend.host, target.backend.port);
+    let proxy_host = target
+        .nginx_proxy_host
+        .as_deref()
+        .unwrap_or(&backend_authority);
     let transformed = evaluated_proxy_headers(
         scope,
         req,
@@ -3348,7 +3402,7 @@ where
         https,
         forwarded_authority,
         host,
-        &backend_authority,
+        proxy_host,
     )?;
     let transformed_host = transformed_header(&transformed, "host");
     let upstream_host = if let Some(value) = transformed_host {
@@ -3375,7 +3429,7 @@ where
         }
         forwarded_authority.to_string()
     } else {
-        format!("{}:{}", target.backend.host, target.backend.port)
+        proxy_host.to_string()
     };
     let mut head = ProxyWireBuilder::new(b"GET", &path)?;
     head.header(b"Host", upstream_host.as_bytes())?;
@@ -3942,6 +3996,10 @@ fn proxy_once_budgeted(
         ));
     }
     let backend_authority = format!("{}:{}", target.backend.host, target.backend.port);
+    let proxy_host = target
+        .nginx_proxy_host
+        .as_deref()
+        .unwrap_or(&backend_authority);
     let transformed = evaluated_proxy_headers(
         scope,
         req,
@@ -3950,7 +4008,7 @@ fn proxy_once_budgeted(
         https,
         forwarded_host,
         host,
-        &backend_authority,
+        proxy_host,
     )?;
     let transformed_host = transformed_header(&transformed, "host");
     let upstream_host = if let Some(value) = transformed_host {
@@ -3977,7 +4035,7 @@ fn proxy_once_budgeted(
         }
         forwarded_host.to_string()
     } else {
-        format!("{}:{}", target.backend.host, target.backend.port)
+        proxy_host.to_string()
     };
     let mut head = ProxyWireBuilder::new(req.method.as_bytes(), &path)?;
     head.header(b"Host", upstream_host.as_bytes())?;
@@ -4180,6 +4238,16 @@ fn proxy_once_budgeted(
         crate::verified::ProxyResponseFraming::Chunked => (false, None, true),
         crate::verified::ProxyResponseFraming::Eof => (false, None, false),
     };
+    // HEAD and 304 may describe the selected representation's length even
+    // though this message has no body. The wire writer preserves that value.
+    if no_body && (req.method == "HEAD" || status == 304) {
+        if let Some((_, value)) = framing_headers
+            .iter()
+            .find(|(name, _)| name == b"content-length")
+        {
+            headers.push(("content-length".into(), value.clone()));
+        }
+    }
     if (300..400).contains(&status) {
         // Apache's proxy reverse rules also cover relative Location values.
         if let Some((_, value)) = headers.iter_mut().find(|(n, _)| n == "location") {
@@ -4340,8 +4408,14 @@ fn proxy_once_budgeted(
         url_path.as_bytes(),
         resource_budget,
     );
-    let reusable =
-        response_http11 && !backend_closes && reusable_framing && reader.buffer().is_empty();
+    // A bodyless response supplies no body delimiter proving that the backend
+    // will remain silent. Delayed surplus bytes can arrive after this buffer
+    // check and poison the next pooled request, so retire this connection.
+    let reusable = response_http11
+        && !backend_closes
+        && reusable_framing
+        && !no_body
+        && reader.buffer().is_empty();
     let stream = reusable.then(|| reader.into_inner().into_inner());
     Ok((response, stream))
 }
@@ -4381,6 +4455,7 @@ pub fn fuzz_parse_proxy_response(data: &[u8]) {
         },
         path: "/".into(),
         suffix: String::new(),
+        nginx_proxy_host: None,
         reverse: Vec::new(),
         balancer: None,
         fail_on_status: Vec::new(),
@@ -4457,6 +4532,7 @@ fn alternate_target(
     Some(Target {
         path,
         suffix: target.suffix.clone(),
+        nginx_proxy_host: target.nginx_proxy_host.clone(),
         backend,
         reverse: target.reverse.clone(),
         balancer: Some(name.clone()),
@@ -5617,6 +5693,7 @@ mod tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/api".into(),
                 backend: format!("http://127.0.0.1:{port}/"),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -5744,6 +5821,7 @@ mod more_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/app".into(),
                 backend: format!("http://127.0.0.1:{port}/"),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -5775,6 +5853,7 @@ mod more_tests {
                 .push(crate::config::ProxyPassRule {
                     prefix: "/app".into(),
                     backend: format!("http://127.0.0.1:{port}/"),
+                    nginx_proxy_host: None,
                     sticky_cookie: None,
                     fail_on_status: Vec::new(),
                     route_order: 0,
@@ -5816,6 +5895,7 @@ mod more_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/app".into(),
                 backend: "http://127.0.0.1:1/".into(),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -5894,6 +5974,7 @@ mod more_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/bal".into(),
                 backend: "balancer://cluster/".into(),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -5970,6 +6051,7 @@ mod more_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/pool".into(),
                 backend: format!("http://127.0.0.1:{port}/"),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -6185,6 +6267,7 @@ mod more_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/surplus".into(),
                 backend: format!("http://127.0.0.1:{port}/"),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -6264,6 +6347,7 @@ mod more_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/stale".into(),
                 backend: format!("http://127.0.0.1:{port}/"),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -6340,6 +6424,7 @@ mod more_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/fo".into(),
                 backend: "balancer://failover/".into(),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -6410,6 +6495,7 @@ mod more_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/stream".into(),
                 backend: format!("http://127.0.0.1:{port}/"),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -6499,6 +6585,7 @@ mod more_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/fs".into(),
                 backend: "balancer://failstatus/".into(),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -6580,6 +6667,7 @@ mod more_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/fa".into(),
                 backend: "balancer://failauth/".into(),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -6637,6 +6725,7 @@ mod more_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/sticky".into(),
                 backend: "balancer://sticky/".into(),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -6675,6 +6764,7 @@ mod more_tests {
             },
             path: "/".into(),
             suffix: String::new(),
+            nginx_proxy_host: None,
             reverse: Vec::new(),
             balancer: None,
             fail_on_status: Vec::new(),
@@ -6742,6 +6832,7 @@ mod more_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/app".into(),
                 backend: "http://127.0.0.1:9000/".into(),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -6794,6 +6885,7 @@ mod more_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/app".into(),
                 backend: "http://127.0.0.1:9001/".into(),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 1,
@@ -6875,6 +6967,7 @@ mod more_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/bal".into(),
                 backend: "balancer://cluster/".into(),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -7136,6 +7229,7 @@ mod coverage_tests {
             backend,
             path,
             suffix: String::new(),
+            nginx_proxy_host: None,
             reverse: Vec::new(),
             balancer: None,
             fail_on_status: Vec::new(),
@@ -7536,6 +7630,7 @@ mod coverage_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/b".into(),
                 backend: "balancer://empty".into(),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -7550,6 +7645,7 @@ mod coverage_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/p".into(),
                 backend: "http://127.0.0.1:9000/base".into(),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -7908,7 +8004,7 @@ mod coverage_tests {
 
         let mut head = req("/x");
         head.method = "HEAD".into();
-        let (resp, _) = proxy_once(
+        let (resp, reusable) = proxy_once(
             Box::new(MockStream::new(
                 "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n",
             )),
@@ -7922,6 +8018,19 @@ mod coverage_tests {
         )
         .unwrap();
         assert!(matches!(resp.body, Body::Empty));
+        assert!(reusable.is_none());
+        assert_eq!(
+            crate::http::preserved_response_content_length(&resp, true).unwrap(),
+            Some(100)
+        );
+
+        let (resp, reusable) =
+            run("HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n").unwrap();
+        assert!(reusable.is_none());
+        assert_eq!(
+            crate::http::preserved_response_content_length(&resp, false).unwrap(),
+            Some(100)
+        );
 
         let (resp, _) =
             run("HTTP/1.1 200 OK\r\nKeep-Alive: timeout=5\r\nContent-Length: 0\r\n\r\n").unwrap();
@@ -8020,6 +8129,51 @@ mod coverage_tests {
     }
 
     #[test]
+    fn nginx_proxy_host_uses_configured_authority_and_respects_host_override() {
+        let response = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+        for custom_host in [false, true] {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let stream = CapturingStream {
+                input: Cursor::new(response.to_vec()),
+                written: Arc::clone(&written),
+            };
+            let mut target = target();
+            target.nginx_proxy_host = Some("app".into());
+            let mut request = req("/x");
+            request.headers.push("Host", "client.example");
+            let mut scope = Scope::default();
+            let mut transforms =
+                vec![
+                    crate::config_ir::ProxyHeaderTransform::new("X-Proxy-Host", "$proxy_host")
+                        .unwrap(),
+                ];
+            if custom_host {
+                transforms
+                    .push(crate::config_ir::ProxyHeaderTransform::new("Host", "$host").unwrap());
+            }
+            scope.proxy_policy.request_headers = Some(transforms);
+            proxy_once(
+                Box::new(stream),
+                &target,
+                &request,
+                &scope,
+                "/x",
+                "127.0.0.1:1".parse().unwrap(),
+                false,
+                "canonical.example",
+            )
+            .unwrap();
+            let head = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+            let expected_host = if custom_host { "client.example" } else { "app" };
+            assert!(
+                head.contains(&format!("\r\nHost: {expected_host}\r\n")),
+                "{head}"
+            );
+            assert!(head.contains("\r\nx-proxy-host: app\r\n"), "{head}");
+        }
+    }
+
+    #[test]
     fn unavailable_backends_are_skipped_in_matching() {
         let dir = std::env::temp_dir().join(format!("httpd-rs-proxy-skip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -8034,6 +8188,7 @@ mod coverage_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/u".into(),
                 backend: "balancer://missing".into(),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -8507,6 +8662,7 @@ mod coverage_tests {
             backend,
             path,
             suffix: String::new(),
+            nginx_proxy_host: None,
             reverse: Vec::new(),
             balancer: None,
             fail_on_status: Vec::new(),
@@ -9022,6 +9178,7 @@ mod coverage_tests {
             backend,
             path,
             suffix: String::new(),
+            nginx_proxy_host: None,
             reverse: Vec::new(),
             balancer: None,
             fail_on_status: Vec::new(),
@@ -9136,6 +9293,7 @@ mod coverage_tests {
             backend,
             path,
             suffix: String::new(),
+            nginx_proxy_host: None,
             reverse: Vec::new(),
             balancer: Some("test".into()),
             fail_on_status: Vec::new(),
@@ -9192,6 +9350,7 @@ mod coverage_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/fo".into(),
                 backend: format!("balancer://{balancer}"),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -9264,6 +9423,7 @@ mod coverage_tests {
             .push(crate::config::ProxyPassRule {
                 prefix: "/fs".into(),
                 backend: format!("balancer://{balancer}"),
+                nginx_proxy_host: None,
                 sticky_cookie: None,
                 fail_on_status: Vec::new(),
                 route_order: 0,
@@ -9331,6 +9491,7 @@ mod coverage_tests {
             backend,
             path,
             suffix: String::new(),
+            nginx_proxy_host: None,
             reverse: Vec::new(),
             balancer: None,
             fail_on_status: Vec::new(),

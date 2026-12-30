@@ -712,6 +712,7 @@ struct Lowerer {
 struct NginxUpstreamIdentities {
     http: String,
     https: String,
+    members: Vec<(String, String)>,
 }
 
 impl NginxUpstreamIdentities {
@@ -719,6 +720,7 @@ impl NginxUpstreamIdentities {
         Self {
             http: format!("__httpd_rs_nginx_{index}_http"),
             https: format!("__httpd_rs_nginx_{index}_https"),
+            members: Vec::new(),
         }
     }
 
@@ -1350,6 +1352,9 @@ impl Lowerer {
         if members.is_empty() {
             self.error(node, "upstream requires at least one valid server");
         }
+        if let Some(upstream) = self.upstreams.get_mut(name) {
+            upstream.members = members.iter().map(|(_, pair)| pair.clone()).collect();
+        }
         for (identity, tls) in [(&identities.http, false), (&identities.https, true)] {
             self.emit_section_start(node, "proxy".into(), vec![format!("balancer://{identity}")]);
             for (child, (http, https)) in &members {
@@ -1673,12 +1678,11 @@ impl Lowerer {
                     self.error(node, "auth_basic variables are not supported");
                 }
                 else if node.args.as_slice() == ["off"] { self.error(node, "auth_basic off cannot safely cancel an inherited authorization policy"); }
-                else if node.args.len() == 1 { self.directive(node, "AuthType", vec!["Basic".into()]); self.directive(node, "AuthName", node.args.clone()); }
+                else if node.args.len() == 1 { self.directive(node, "AuthType", vec!["Basic".into()]); self.directive(node, "AuthName", node.args.clone()); self.directive(node, "Require", vec!["valid-user".into()]); }
                 else { self.error(node, "auth_basic requires one realm or off"); }
             }
             "auth_basic_user_file" => {
                 self.simple(node, "AuthUserFile", 1, 1);
-                self.directive(node, "Require", vec!["valid-user".into()]);
             }
             "try_files" if context != Context::Http => {
                 self.lower_try_files(node)
@@ -1909,8 +1913,20 @@ impl Lowerer {
             );
             return;
         };
+        // The balancer uses an internal name and resolves to a concrete
+        // member, but nginx's default Host and $proxy_host use this original
+        // authority. Preserve it as a sealed route attribute.
+        let proxy_host = authority.to_string();
         let has_uri = uri.is_some();
+        let mut reverse_backends = Vec::new();
         if let Some(upstream) = self.upstreams.get(authority) {
+            for (http, https) in &upstream.members {
+                let origin = if tls { https } else { http };
+                reverse_backends.push(format!("{}{}", origin, uri.unwrap_or("")));
+                if has_uri {
+                    reverse_backends.push(origin.clone());
+                }
+            }
             backend = format!("balancer://{}{}", upstream.for_tls(tls), uri.unwrap_or(""));
         }
         if route_is_regex && has_uri {
@@ -1940,16 +1956,25 @@ impl Lowerer {
         self.directive(
             node,
             "HttpdRsRouteProxyPass",
-            vec![dispatch_prefix.into(), backend.clone()],
+            vec![
+                dispatch_prefix.into(),
+                backend.clone(),
+                format!("proxyhost={proxy_host}"),
+            ],
         );
-        if !proxy_redirect_off
-            && (backend.starts_with("http://") || backend.starts_with("https://"))
-        {
-            self.directive(
-                node,
-                "HttpdRsRouteProxyPassReverse",
-                vec![route.into(), backend],
-            );
+        if !proxy_redirect_off {
+            if reverse_backends.is_empty()
+                && (backend.starts_with("http://") || backend.starts_with("https://"))
+            {
+                reverse_backends.push(backend);
+            }
+            for reverse_backend in reverse_backends {
+                self.directive(
+                    node,
+                    "HttpdRsRouteProxyPassReverse",
+                    vec![route.into(), reverse_backend],
+                );
+            }
         }
     }
 
@@ -3126,6 +3151,92 @@ mod tests {
     }
 
     #[test]
+    fn exact_location_with_brackets_preserves_ast_cardinality() {
+        let (parsed, certificate) = Parser::new(
+            "http { server { location = /item[0] { return 302 /next; } } }",
+            Path::new("nginx.conf"),
+            0,
+        )
+        .parse()
+        .unwrap();
+        assert_eq!(certificate.nodes, count_nodes(&parsed));
+        let dir = tempdir("exact-brackets");
+        let config = dir.join("nginx.conf");
+        std::fs::write(
+            &config,
+            "events { worker_connections 64; } http { server { listen 127.0.0.1:18080; location = /item[0] { return 302 /next; } } }",
+        )
+        .unwrap();
+        let empty = HashMap::new();
+        let loaded = crate::config::Config::load_format(
+            crate::config_ir::ConfigFormat::Nginx,
+            &config,
+            &dir,
+            &empty,
+            &empty,
+            false,
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(loaded.is_ok(), "{loaded:?}");
+    }
+
+    #[test]
+    fn basic_auth_inherits_realm_and_file_separately() {
+        let dir = tempdir("basic-auth-scopes");
+        let users = dir.join("users");
+        std::fs::write(&users, "alice:{SHA}qUqP5cyxm6YcTAhz05Hph5gvu9M=\n").unwrap();
+        let config = dir.join("nginx.conf");
+        std::fs::write(&config, format!(
+            "events {{ worker_connections 64; }} http {{ auth_basic_user_file {}; server {{ listen 127.0.0.1:18080; location = /open {{ }} location = /private {{ auth_basic Restricted; }} location = /move {{ auth_basic Restricted; return 302 /next; }} }} }}",
+            users.display(),
+        )).unwrap();
+        let empty = HashMap::new();
+        let cfg = crate::config::Config::load_format(
+            crate::config_ir::ConfigFormat::Nginx,
+            &config,
+            &dir,
+            &empty,
+            &empty,
+            false,
+        )
+        .unwrap();
+        let vhost = cfg.vhosts.first();
+        let open = cfg.base_scope_with_route(vhost, "/open");
+        let private = cfg.base_scope_with_route(vhost, "/private");
+        assert!(open.authorization.requires.is_none());
+        assert!(private.authorization.requires.is_some());
+        assert_eq!(
+            private.authorization.auth_name.as_deref(),
+            Some("Restricted")
+        );
+        let req = crate::http::Request {
+            method: "GET".into(),
+            target: b"/move".to_vec(),
+            raw_path: b"/move".to_vec(),
+            query: Vec::new(),
+            version: crate::http::Version::Http11,
+            headers: Default::default(),
+            body: Vec::new(),
+            body_spool: None,
+            keep_alive: false,
+            expect_continue: false,
+            framing: crate::verified::BodyFraming::None,
+        };
+        assert_eq!(
+            crate::server::dispatch(
+                &cfg,
+                &req,
+                "127.0.0.1:12345".parse().unwrap(),
+                "127.0.0.1",
+                18080
+            )
+            .status,
+            302
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn verified_lexer_and_parser_fail_closed_at_their_bounds() {
         for text in ["http { x 'unterminated; }", "http { x trailing\\"] {
             assert!(Parser::new(text, Path::new("nginx.conf"), 0)
@@ -3409,7 +3520,7 @@ mod tests {
         let RouteMatcher::Regex { regex, .. } = parse_location(&caseless).unwrap().0 else {
             panic!("~* did not compile to a regex location");
         };
-        assert!(regex.is_nginx_match("/admin"));
+        assert!(regex.is_nginx_match("/admin").unwrap());
     }
 
     #[test]
@@ -3840,6 +3951,52 @@ mod tests {
     }
 
     #[test]
+    fn raw_prefix_alias_and_proxy_winners_do_not_fall_through_to_root() {
+        let dir = tempdir("raw-prefix-mapping");
+        let docroot = dir.join("www");
+        let assets = dir.join("assets");
+        std::fs::create_dir_all(&docroot).unwrap();
+        std::fs::create_dir_all(&assets).unwrap();
+        let config = dir.join("nginx.conf");
+        std::fs::write(
+            &config,
+            format!(
+                "events {{ worker_connections 64; }}\n\
+                 http {{ server {{\n\
+                   listen 127.0.0.1:18089;\n\
+                   server_name example.test;\n\
+                   root {};\n\
+                   location /img {{ alias {}/; }}\n\
+                   location /api {{ proxy_pass http://127.0.0.1:19080/v1/; }}\n\
+                 }} }}\n",
+                docroot.display(),
+                assets.display(),
+            ),
+        )
+        .unwrap();
+        let empty = std::collections::HashMap::new();
+        let cfg = crate::config::Config::load_format(
+            crate::config_ir::ConfigFormat::Nginx,
+            &config,
+            &dir,
+            &empty,
+            &empty,
+            false,
+        )
+        .unwrap();
+        let vhost = cfg.select_vhost(None, 18089, Some("example.test"));
+        let (root, rel, _) = crate::server::map_path(&cfg, vhost, b"/img_backup.env").unwrap();
+        assert_eq!(root, assets);
+        assert_eq!(rel, std::path::PathBuf::from("_backup.env"));
+        let (scope, _) = cfg.base_scope_with_route_identity(vhost, "/api_keys.txt");
+        assert!(crate::proxy::matches_route(&scope, "/api_keys.txt"));
+        let target = crate::proxy::match_target_req(&cfg, &scope, "/api_keys.txt", None).unwrap();
+        assert!(target.proxy_url.ends_with("/v1/_keys.txt"));
+        assert!(crate::server::map_path(&cfg, vhost, b"").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn explicit_default_and_nginx_wildcard_precedence_survive_lowering() {
         let dir = tempdir("server-selection");
         let config = dir.join("nginx.conf");
@@ -4005,6 +4162,7 @@ mod tests {
             &config,
             "events { worker_connections 64; }\n\
              http {\n\
+               gzip on;\n\
                upstream app {\n\
                  server 127.0.0.1:19001;\n\
                  server 127.0.0.1:19002;\n\
@@ -4013,6 +4171,8 @@ mod tests {
                  listen 127.0.0.1:18084;\n\
                  location /api/ { proxy_pass http://app/base/; }\n\
                  location /secure/ { proxy_pass https://app/base/; }\n\
+                 location /named/ { proxy_pass http://app/v1; }\n\
+                 location /uncompressed/ { gzip off; }\n\
                }\n\
              }\n",
         )
@@ -4030,8 +4190,22 @@ mod tests {
         let vhost = cfg.select_vhost(None, 18084, None).unwrap();
         let plain_scope = cfg.base_scope_with_route(Some(vhost), "/api/item");
         let secure_scope = cfg.base_scope_with_route(Some(vhost), "/secure/item");
+        let named_scope = cfg.base_scope_with_route(Some(vhost), "/named/admin");
+        let uncompressed_scope = cfg.base_scope_with_route(Some(vhost), "/uncompressed/file");
         let plain_backend = &plain_scope.proxy_policy.proxy_passes[0].backend;
         let secure_backend = &secure_scope.proxy_policy.proxy_passes[0].backend;
+        assert_eq!(
+            plain_scope.proxy_policy.proxy_passes[0]
+                .nginx_proxy_host
+                .as_deref(),
+            Some("app")
+        );
+        assert_eq!(
+            named_scope.proxy_policy.proxy_passes[0]
+                .nginx_proxy_host
+                .as_deref(),
+            Some("app")
+        );
         assert!(plain_backend.starts_with("balancer://__httpd_rs_nginx_"));
         assert!(secure_backend.starts_with("balancer://__httpd_rs_nginx_"));
         assert_ne!(plain_backend, secure_backend);
@@ -4039,6 +4213,22 @@ mod tests {
         let secure = crate::proxy::match_target(&cfg, &secure_scope, "/secure/item").unwrap();
         assert_eq!(plain.proxy_url, "http://127.0.0.1:19001/base/item");
         assert_eq!(secure.proxy_url, "https://127.0.0.1:19001/base/item");
+        let named = crate::proxy::match_target(&cfg, &named_scope, "/named/admin").unwrap();
+        assert!(named.proxy_url.starts_with("http://127.0.0.1:1900"));
+        assert!(named.proxy_url.ends_with("/v1admin"));
+        assert!(named_scope
+            .proxy_policy
+            .proxy_reverses
+            .iter()
+            .any(|rule| { rule.backend == "http://127.0.0.1:19001/v1" }));
+        assert!(uncompressed_scope
+            .mapping_policy
+            .unsupported_filters
+            .is_empty());
+        assert!(matches!(
+            uncompressed_scope.compression_policy.compression_rules.last(),
+            Some(crate::config::CompressionRule::Set(kinds)) if kinds.is_empty()
+        ));
         assert_eq!(cfg.balancers.len(), 2);
         assert_eq!(cfg.balancers[0].members.len(), 2);
         assert_eq!(cfg.balancers[1].members.len(), 2);

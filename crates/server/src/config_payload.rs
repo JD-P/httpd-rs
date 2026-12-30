@@ -221,6 +221,8 @@ pub(crate) struct SealedAliasRegex {
 pub(crate) struct SealedProxyPass {
     pub(crate) prefix: String,
     pub(crate) backend: String,
+    /// nginx's configured proxy_pass authority, before named-upstream lowering.
+    pub(crate) nginx_proxy_host: Option<String>,
     pub(crate) sticky_cookie: Option<String>,
     pub(crate) fail_on_status: Vec<u16>,
     pub(crate) fastcgi: bool,
@@ -708,6 +710,7 @@ impl SealedPayload {
                     return Err(format!("unsupported ProxyPass backend '{}'", args[1]));
                 }
                 let mut sticky_cookie = None;
+                let mut nginx_proxy_host = None;
                 let mut fail_on_status = Vec::new();
                 for item in &args[2..] {
                     let (key, value) = item.split_once('=').ok_or_else(|| {
@@ -715,6 +718,18 @@ impl SealedPayload {
                     })?;
                     match key.to_ascii_lowercase().as_str() {
                         "stickysession" => sticky_cookie = Some(value.to_string()),
+                        "proxyhost" if directive == "httpdrsrouteproxypass" => {
+                            if nginx_proxy_host.is_some()
+                                || crate::util::parse_http_authority(value.as_bytes(), 80).is_none()
+                                || crate::verified::sanitize_header_value(value.as_bytes())
+                                    .is_none()
+                            {
+                                return Err(
+                                    "invalid or duplicate nginx proxy_pass authority".into()
+                                );
+                            }
+                            nginx_proxy_host = Some(value.to_string());
+                        }
                         "failonstatus" => {
                             let (statuses, unparsable) = crate::config::parse_status_list(value);
                             if !unparsable.is_empty() {
@@ -731,6 +746,7 @@ impl SealedPayload {
                     prefix: args[0].clone(),
                     fastcgi: args[1].to_ascii_lowercase().contains("fcgi://"),
                     backend: args[1].clone(),
+                    nginx_proxy_host,
                     sticky_cookie,
                     fail_on_status,
                 })
@@ -1895,6 +1911,49 @@ mod tests {
                 "bounded unsigned payload accepted {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn nginx_proxy_host_is_a_sealed_http_authority() {
+        let schema = PayloadSchema::typed(
+            PayloadArity::at_least(2),
+            true,
+            PayloadValueSchema::ProxyPass,
+        );
+        let base = ["/api".to_string(), "balancer://app/base/".to_string()];
+        let sealed = SealedPayload::seal(
+            "httpdrsrouteproxypass",
+            vec![base[0].clone(), base[1].clone(), "proxyhost=app".into()],
+            schema,
+        )
+        .unwrap();
+        assert_eq!(
+            sealed.proxy_pass().unwrap().nginx_proxy_host.as_deref(),
+            Some("app")
+        );
+        for bad in [
+            "proxyhost=app\r\nX-Injected: yes",
+            "proxyhost=",
+            "proxyhost=app/path",
+        ] {
+            assert!(SealedPayload::seal(
+                "httpdrsrouteproxypass",
+                vec![base[0].clone(), base[1].clone(), bad.into()],
+                schema,
+            )
+            .is_err());
+        }
+        assert!(SealedPayload::seal(
+            "httpdrsrouteproxypass",
+            vec![
+                base[0].clone(),
+                base[1].clone(),
+                "proxyhost=app".into(),
+                "proxyhost=other".into()
+            ],
+            schema,
+        )
+        .is_err());
     }
 
     #[test]

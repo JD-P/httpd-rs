@@ -90,7 +90,6 @@ pub fn apply_req(
             &fname,
             &mut deferred,
         );
-        deferred.sort_by_key(|rule| rule.order);
         let mut chain_state: HashMap<usize, bool> = HashMap::new();
         crate::config::apply_deferred_req(
             scope,
@@ -163,6 +162,15 @@ pub fn apply_req_deferred_with_root(
     let dirs = ancestor_dirs(start)?;
     let mut access_layers = 0usize;
     let mut access_instructions = 0usize;
+    let mut chain_ids = HashMap::new();
+    let mut next_chain_id = 0usize;
+    let mut existing = deferred.iter().chain(files.iter()).collect::<Vec<_>>();
+    while let Some(rule) = existing.pop() {
+        if let Some(chain) = rule.chain {
+            next_chain_id = next_chain_id.max(chain.saturating_add(1));
+        }
+        existing.extend(rule.nested.iter());
+    }
     let can_read_access = cfg.override_enabled && cfg.override_applicable(fs_path);
     let mut ignored_locations = Vec::new();
     for dir in dirs {
@@ -247,7 +255,14 @@ pub fn apply_req_deferred_with_root(
                 .unwrap_or_default();
             let mut layer_files = 0usize;
             let mut layer_conditionals = 0usize;
-            for rule in &delta.rules {
+            for original in &delta.rules {
+                let mut rule = original.clone();
+                crate::policy_ref::rebase_rule_chains(
+                    &mut rule,
+                    access_layers,
+                    &mut chain_ids,
+                    &mut next_chain_id,
+                );
                 match crate::verified::access_layer_slot(
                     rule.condition.is_some(),
                     rule.branch == ConditionBranch::Normal,
@@ -716,7 +731,7 @@ pub fn trace_access_files_with_root(
 fn rule_matches(kind: &MatchKind, fname: &str, url_path: &str) -> bool {
     match kind {
         MatchKind::Always => true,
-        MatchKind::Files(re) | MatchKind::FilesMatch(re) => re.is_match(fname.as_bytes()),
+        MatchKind::Files(re) | MatchKind::FilesMatch(re) => re.is_match(fname.as_bytes()).unwrap(),
         MatchKind::FilesGlob(pattern) => {
             crate::glob::fnmatch(pattern.as_bytes(), fname.as_bytes(), false)
         }
@@ -730,9 +745,9 @@ fn rule_matches(kind: &MatchKind, fname: &str, url_path: &str) -> bool {
         MatchKind::LocationGlob(pattern) => {
             crate::glob::fnmatch(pattern.as_bytes(), url_path.as_bytes(), true)
         }
-        MatchKind::LocationMatch(re) => re.is_match(url_path.as_bytes()),
+        MatchKind::LocationMatch(re) => re.is_match(url_path.as_bytes()).unwrap(),
         MatchKind::Directory(p) => Path::new(url_path).starts_with(p),
-        MatchKind::DirectoryMatch(re) => re.is_match(url_path.as_bytes()),
+        MatchKind::DirectoryMatch(re) => re.is_match(url_path.as_bytes()).unwrap(),
     }
 }
 
@@ -1216,6 +1231,7 @@ fn parse_access_bytes_inner(
         None,
         false,
         &mut next_chain,
+        &identity.mapping_root,
         None,
     )
     .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1429,6 +1445,19 @@ fn seal_access_section(
                 .map_or((false, raw.as_str()), |path| (true, path));
             if path.is_empty() {
                 return Err("<IfFile> requires a non-empty path".into());
+            }
+            let candidate = Path::new(path);
+            if candidate.is_absolute()
+                || candidate.components().any(|component| {
+                    matches!(
+                        component,
+                        std::path::Component::ParentDir | std::path::Component::Prefix(_)
+                    )
+                })
+            {
+                return Err(
+                    "<IfFile> in an access file must stay beneath the request mapping root".into(),
+                );
             }
             AccessSectionPayload::IfFile {
                 negated,
@@ -1661,6 +1690,7 @@ fn parse_block(
     end: Option<&str>,
     require_only: bool,
     next_chain: &mut usize,
+    iffile_root: &Path,
     limit: Option<&MethodSet>,
 ) -> Result<(), String> {
     let mut current_chain: Option<usize> = None;
@@ -1754,17 +1784,21 @@ fn parse_block(
                         let AccessSectionPayload::IfFile { negated, path } = payload else {
                             unreachable!("sealed IfFile section payload")
                         };
-                        let raw_path = path.as_str();
-                        let candidate = Path::new(raw_path);
-                        let candidate = if candidate.is_absolute() {
-                            candidate.to_path_buf()
-                        } else {
-                            cfg.server_root.join(candidate)
+                        // Resolve relative operands with the same retained
+                        // mapping root used for request file tests. A local
+                        // author must not use <IfFile> to probe host paths.
+                        let exists = match crate::files::probe_beneath(
+                            iffile_root,
+                            Path::new(path),
+                            false,
+                        ) {
+                            Ok(_) => true,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(error) => return Err(format!("line {line}: <IfFile>: {error}")),
                         };
-                        let exists = crate::files::metadata_cached(&candidate).is_ok();
                         let selected = exists != *negated;
                         debug_assert!(httpd_rs_verified::iffile_exec_on_read_admit(
-                            candidate.is_absolute(),
+                            iffile_root.is_absolute(),
                             true,
                         ));
                         // Apache's <IfFile> is EXEC_ON_READ.  Parse children
@@ -1787,6 +1821,7 @@ fn parse_block(
                             Some(&name),
                             false,
                             next_chain,
+                            iffile_root,
                             None,
                         )?;
                         if selected {
@@ -1848,6 +1883,7 @@ fn parse_block(
                             Some(&name),
                             false,
                             next_chain,
+                            iffile_root,
                             None,
                         )?;
                         if inner_rules
@@ -1885,6 +1921,7 @@ fn parse_block(
                             Some(&name),
                             true,
                             next_chain,
+                            iffile_root,
                             limit,
                         )?;
                         // Require sections only accept Require directives, so
@@ -1964,6 +2001,7 @@ fn parse_block(
                             Some(&name),
                             false,
                             next_chain,
+                            iffile_root,
                             Some(&combined),
                         )?;
                     }
@@ -1988,6 +2026,7 @@ fn parse_block(
                             Some(&name),
                             false,
                             next_chain,
+                            iffile_root,
                             None,
                         )?;
                         rules.push(ScopeRule {
@@ -2022,6 +2061,7 @@ fn parse_block(
                                 Some(&name),
                                 require_only,
                                 next_chain,
+                                iffile_root,
                                 limit,
                             )?;
                         } else {
@@ -2050,6 +2090,7 @@ fn parse_block(
                                 Some(&name),
                                 require_only,
                                 next_chain,
+                                iffile_root,
                                 limit,
                             )?;
                         } else {
@@ -2088,6 +2129,7 @@ fn parse_block(
                                 Some(&name),
                                 require_only,
                                 next_chain,
+                                iffile_root,
                                 limit,
                             )?;
                         } else {
@@ -2112,6 +2154,7 @@ fn parse_block(
                                 Some(&name),
                                 require_only,
                                 next_chain,
+                                iffile_root,
                                 limit,
                             )?;
                         } else {
@@ -3689,12 +3732,11 @@ mod tests {
     }
 
     #[test]
-    fn iffile_is_frozen_against_server_root_and_preserves_child_phase() {
+    fn iffile_is_confined_to_mapping_root_and_preserves_child_phase() {
         let dir = tempdir("iffile");
         fs::create_dir_all(dir.join("sub")).unwrap();
-        // A relative operand is resolved against ServerRoot, not against the
-        // directory containing the access file or DocumentRoot.
-        fs::write(dir.join("maintenance.flag"), "x").unwrap();
+        // An access-file author can inspect only the selected mapping root.
+        fs::write(dir.join("sub/maintenance.flag"), "x").unwrap();
         let cfg = config(&dir, "Listen 127.0.0.1:0\n");
         let file = dir.join("sub/.htaccess");
         let parse = |text: &str| {
@@ -3708,9 +3750,23 @@ mod tests {
         assert!(matches!(parsed.rules[0].kind, MatchKind::FilesGlob(_)));
         assert!(parsed.rules[0].condition.is_none());
 
-        fs::remove_file(dir.join("maintenance.flag")).unwrap();
+        fs::remove_file(dir.join("sub/maintenance.flag")).unwrap();
         let parsed = parse("<IfFile maintenance.flag>\nHeader set X-IfFile yes\n</IfFile>\n");
         assert!(parsed.scope.header_policy.set_headers.is_empty());
+        fs::write(dir.join("outside.flag"), "x").unwrap();
+        assert!(parse_file(&cfg, &file, OverrideMode::All, "/sub").is_ok());
+        fs::write(
+            &file,
+            "<IfFile ../outside.flag>\nRequire all granted\n</IfFile>\n",
+        )
+        .unwrap();
+        assert!(parse_file(&cfg, &file, OverrideMode::All, "/sub").is_err());
+        fs::write(
+            &file,
+            "<IfFile /etc/passwd>\nRequire all granted\n</IfFile>\n",
+        )
+        .unwrap();
+        assert!(parse_file(&cfg, &file, OverrideMode::All, "/sub").is_err());
 
         // Apache rejects extra operands instead of selecting only the first.
         fs::write(dir.join("first.flag"), "x").unwrap();

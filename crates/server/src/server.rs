@@ -5657,7 +5657,7 @@ fn bind_multiview_grant(
                 server_name,
                 local_port,
                 https,
-                authorization,
+                authorization.into(),
             ));
         }
         crate::rewrite::Outcome::Internal {
@@ -6346,6 +6346,45 @@ fn normalized_redirect_location(
     }
 }
 
+enum RedirectAdmission {
+    Authorized(access::AuthorizedOutcome),
+    NginxReturn(access::ConfiguredNginxRedirect),
+}
+
+impl From<access::AuthorizedOutcome> for RedirectAdmission {
+    fn from(value: access::AuthorizedOutcome) -> Self {
+        Self::Authorized(value)
+    }
+}
+
+impl RedirectAdmission {
+    fn require_redirect(
+        &self,
+        generation: crate::config::ConfigurationGeneration,
+        status: u16,
+        location: &[u8],
+    ) -> bool {
+        match self {
+            Self::Authorized(value) => value.require_redirect(generation, status, location),
+            Self::NginxReturn(value) => value.require_redirect(generation, status, location),
+        }
+    }
+
+    fn scope(&self) -> &Scope {
+        match self {
+            Self::Authorized(value) => value.scope(),
+            Self::NginxReturn(value) => value.scope(),
+        }
+    }
+
+    fn public_url_path(&self) -> &str {
+        match self {
+            Self::Authorized(value) => value.identity().public_url_path(),
+            Self::NginxReturn(value) => value.public_url_path(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn url_redirect_response(
     cfg: &Config,
@@ -6356,7 +6395,7 @@ fn url_redirect_response(
     server_name: &str,
     local_port: u16,
     https: bool,
-    authorization: access::AuthorizedOutcome,
+    authorization: RedirectAdmission,
 ) -> Response {
     let location =
         normalized_redirect_location(cfg, vhost, req, location, server_name, local_port, https);
@@ -6388,10 +6427,54 @@ fn url_redirect_response(
         authorization.scope(),
         req,
         &mut response,
-        authorization.identity().public_url_path().as_bytes(),
+        authorization.public_url_path().as_bytes(),
         &cfg.resource_budget,
     );
     response
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nginx_return_response(
+    cfg: &Config,
+    vhost: Option<&VHost>,
+    scope: &Scope,
+    redirect: &crate::config::Redirect,
+    req: &Request,
+    public_url_path: &str,
+    location: &str,
+    server_name: &str,
+    local_port: u16,
+    https: bool,
+) -> Response {
+    if req.policy_budget_failed()
+        || CanonicalTarget::from_url_path(public_url_path).is_none()
+        || location != redirect.to
+    {
+        return Response::policy_error();
+    }
+    let normalized =
+        normalized_redirect_location(cfg, vhost, req, location, server_name, local_port, https);
+    let Some(admission) = access::ConfiguredNginxRedirect::new(
+        cfg,
+        scope,
+        redirect,
+        public_url_path,
+        redirect.status,
+        normalized.into_bytes(),
+    ) else {
+        return Response::policy_error();
+    };
+    url_redirect_response(
+        cfg,
+        vhost,
+        req,
+        redirect.status,
+        location,
+        server_name,
+        local_port,
+        https,
+        RedirectAdmission::NginxReturn(admission),
+    )
 }
 
 enum UrlProxySelection {
@@ -6818,7 +6901,7 @@ fn run_url_translation_phase(
                         server_name,
                         local_port,
                         https,
-                        authorization,
+                        authorization.into(),
                     ));
                 }
                 crate::rewrite::Outcome::Proxy {
@@ -6983,6 +7066,26 @@ fn run_url_translation_phase(
         }
 
         let current_req = owned_req.as_ref().unwrap_or(req);
+        if cfg.route_program.is_nginx() {
+            if let Some((redirect, location)) =
+                match_redirect(&scope, &target.url_path, Some(current_req))
+            {
+                if redirect.projection == crate::config::RedirectProjection::Exact {
+                    return UrlPhaseResult::Terminal(nginx_return_response(
+                        cfg,
+                        vhost,
+                        &scope,
+                        redirect,
+                        current_req,
+                        &request_uri,
+                        &location,
+                        server_name,
+                        local_port,
+                        https,
+                    ));
+                }
+            }
+        }
         if let Some((redirect_status, location, append_query)) =
             match_redirect(&scope, &target.url_path, Some(current_req)).map(
                 |(redirect, location)| {
@@ -7045,7 +7148,7 @@ fn run_url_translation_phase(
                 server_name,
                 local_port,
                 https,
-                authorization,
+                authorization.into(),
             ));
         }
         if current_req.policy_budget_failed() {
@@ -7738,7 +7841,7 @@ fn dispatch_inner(
                     &server_name,
                     local_port,
                     https,
-                    authorization,
+                    authorization.into(),
                 );
             }
             crate::rewrite::Outcome::Internal {
@@ -8018,6 +8121,25 @@ fn dispatch_inner(
         }
     }
 
+    if cfg.route_program.is_nginx() {
+        if let Some((redirect, location)) = match_redirect(&scope, &url_path, Some(req)) {
+            if redirect.projection == crate::config::RedirectProjection::Exact {
+                return nginx_return_response(
+                    cfg,
+                    vhost,
+                    &scope,
+                    redirect,
+                    req,
+                    &original_url_path,
+                    &location,
+                    &server_name,
+                    local_port,
+                    https,
+                );
+            }
+        }
+    }
+
     // An internal rewrite must not erase authorization attached to the URL the
     // client actually requested.  Apache keeps `<Location>`/`<LocationMatch>`
     // policy for the original URL across internal rewrites; require both the
@@ -8156,7 +8278,7 @@ fn dispatch_inner(
             &server_name,
             local_port,
             https,
-            authorization,
+            authorization.into(),
         );
     }
     if req.policy_budget_failed() {
@@ -9430,6 +9552,9 @@ pub(crate) fn map_path_with_provenance(
     vhost: Option<&VHost>,
     norm: &[u8],
 ) -> Option<MappedPath> {
+    if norm.first() != Some(&b'/') {
+        return None;
+    }
     let url = std::str::from_utf8(norm).ok()?;
     let vhost_slot = match vhost {
         Some(vhost) => u64::try_from(cfg.vhost_position(vhost)?)
@@ -9456,15 +9581,24 @@ pub(crate) fn map_path_with_provenance(
         Some((scope, route_slot)) => (scope, *route_slot),
         None => (vhost.map(|v| &v.scope).unwrap_or(&cfg.global), 0),
     };
+    if base_scope.conditional_error {
+        return None;
+    }
     let mut mapping_scan = httpd_rs_verified::request_mapping_scan_start();
     // Apache's alias table is ordered: the first matching `Alias`,
     // `ScriptAlias`, `AliasMatch` or `ScriptAliasMatch` wins.  A later, more
     // specific alias that overlaps an earlier one never matches.
     for a in &base_scope.mapping_policy.aliases {
         if a.regex.is_none() {
-            if let Some((relative_start, prefix_refinement)) =
+            let matched = if cfg.route_program.is_nginx() {
+                httpd_rs_verified::nginx_alias_prefix_remainder_refined(
+                    a.virtual_path.as_bytes(),
+                    norm,
+                )
+            } else {
                 httpd_rs_verified::alias_prefix_remainder_refined(a.virtual_path.as_bytes(), norm)
-            {
+            };
+            if let Some((relative_start, prefix_refinement)) = matched {
                 mapping_scan = httpd_rs_verified::request_mapping_scan_step(mapping_scan, true)?;
                 let mapping_slot = mapping_scan.winner.checked_add(1)?;
                 let provenance = MappingProvenance {
@@ -9519,9 +9653,13 @@ pub(crate) fn map_path_with_provenance(
             mapping_scan = httpd_rs_verified::request_mapping_scan_step(mapping_scan, false)?;
             continue;
         };
-        let Some(caps) = regex.captures(url.as_bytes()) else {
-            mapping_scan = httpd_rs_verified::request_mapping_scan_step(mapping_scan, false)?;
-            continue;
+        let caps = match regex.captures(url.as_bytes()) {
+            Ok(Some(caps)) => caps,
+            Ok(None) => {
+                mapping_scan = httpd_rs_verified::request_mapping_scan_step(mapping_scan, false)?;
+                continue;
+            }
+            Err(_) => return None,
         };
         mapping_scan = httpd_rs_verified::request_mapping_scan_step(mapping_scan, true)?;
         let mapping_slot = mapping_scan.winner.checked_add(1)?;
@@ -9643,8 +9781,15 @@ fn match_redirect<'a>(
             return Some((r, r.to.clone()));
         }
         if let Some(regex) = &r.regex {
-            let Some(caps) = regex.captures(url.as_bytes()) else {
-                continue;
+            let caps = match regex.captures(url.as_bytes()) {
+                Ok(Some(caps)) => caps,
+                Ok(None) => continue,
+                Err(_) => {
+                    if let Some(req) = req {
+                        let _ = req.charge_policy_work(u64::MAX);
+                    }
+                    return None;
+                }
             };
             let Some(location) = crate::util::expand_regex_captures(&r.to, url.as_bytes(), &caps)
             else {
@@ -13550,7 +13695,7 @@ mod tests {
         let _test_guard = ADMISSION_TEST_LOCK.lock().unwrap();
         let dir = cov_dir("event-keepalive");
         std::fs::write(dir.join("www/index.html"), "ok\n").unwrap();
-        let mut cfg = cov_config(&dir, "KeepAlive On\nKeepAliveTimeout 5\n");
+        let mut cfg = cov_config(&dir, "KeepAlive On\nKeepAliveTimeout 30\n");
         cfg.max_request_workers = 1;
         let budget = cfg.resource_budget.clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

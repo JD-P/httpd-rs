@@ -25,7 +25,10 @@ use regex_automata::{
 };
 
 const DEFAULT_PATTERN_LIMIT: usize = 64 * 1024;
-const DEFAULT_SUBJECT_LIMIT: usize = 64 * 1024;
+// A validated HTTP request head can merge duplicate fields up to 128 KiB.
+// Matching such a field must remain possible without turning it into a
+// ResourceLimit error solely because it crossed the old 64 KiB default.
+const DEFAULT_SUBJECT_LIMIT: usize = 128 * 1024;
 const DEFAULT_WORK_LIMIT: u64 = 16 * 1024 * 1024;
 const DEFAULT_CAPTURE_LIMIT: usize = 128;
 const DEFAULT_SIZE_LIMIT: usize = 2 * 1024 * 1024;
@@ -737,6 +740,7 @@ pub mod bytes {
                 complexity,
                 retained_workspace_bound,
                 final_newline_fallback: translation.final_newline_fallback,
+                final_newline_prefers_trimmed: translation.final_newline_prefers_trimmed,
                 inner: BoundedEngine::new(engine),
                 public_to_inner: Arc::new(public_to_inner),
                 keep_groups: Arc::new(keep_groups),
@@ -937,6 +941,7 @@ pub mod bytes {
         complexity: u64,
         retained_workspace_bound: usize,
         final_newline_fallback: bool,
+        final_newline_prefers_trimmed: bool,
         inner: BoundedEngine,
         public_to_inner: Arc<Vec<usize>>,
         keep_groups: Arc<Vec<usize>>,
@@ -1174,8 +1179,8 @@ pub mod bytes {
                         Self::engine_group(&trimmed, 0).expect("group zero matches");
                     if trimmed_match.0 < full_match.0
                         || (trimmed_match.0 == full_match.0
-                            && trimmed_match.1 < full_match.1
-                            && !self.config.dotall)
+                            && (self.final_newline_prefers_trimmed
+                                || trimmed_match.1 > full_match.1))
                     {
                         Some(trimmed)
                     } else {
@@ -1239,7 +1244,8 @@ pub mod bytes {
             let matched = match (full, trimmed) {
                 (Some(full), Some(trimmed))
                     if trimmed.0 < full.0
-                        || (trimmed.0 == full.0 && trimmed.1 < full.1 && !self.config.dotall) =>
+                        || (trimmed.0 == full.0
+                            && (self.final_newline_prefers_trimmed || trimmed.1 > full.1)) =>
                 {
                     trimmed
                 }
@@ -1615,6 +1621,7 @@ pub mod bytes {
     struct Translation {
         pattern: String,
         final_newline_fallback: bool,
+        final_newline_prefers_trimmed: bool,
         keep_prefix: String,
     }
 
@@ -2347,11 +2354,13 @@ pub mod bytes {
         let bytes = pattern.as_bytes();
         let captures = capture_count(pattern, effective_extended);
         let keep_prefix = choose_keep_prefix(pattern);
-        let absolute_end = contains_escape(pattern, b'z', effective_extended);
+        let mut absolute_ends = Vec::new();
+        let mut final_anchors = Vec::new();
         let mut out = Vec::with_capacity(bytes.len());
         let mut i = 0;
         let mut keep_count = 0;
         let mut final_newline_fallback = false;
+        let mut final_newline_prefers_trimmed = false;
         let mut effective_caseless = caseless;
         let mut option_scopes = Vec::new();
         while i < bytes.len() {
@@ -2400,8 +2409,13 @@ pub mod bytes {
                             "POSIX named class must be nested in a character class",
                         ));
                     }
-                    let (class, end) =
-                        translate_byte_class_caseless(pattern, i, crlf, effective_caseless)?;
+                    let (class, end) = translate_byte_class_caseless(
+                        pattern,
+                        i,
+                        crlf,
+                        effective_caseless,
+                        unicode_pattern,
+                    )?;
                     if unicode_pattern && unicode_class_requires_fallback(bytes, i, end, ucp) {
                         return Err(Error::unsupported(i, "Unicode-sensitive character class"));
                     }
@@ -2529,8 +2543,11 @@ pub mod bytes {
                 }
                 b'$' => {
                     out.push(b'$');
-                    if !effective_multiline && !absolute_end {
+                    if !effective_multiline {
+                        final_anchors.push(i);
                         final_newline_fallback = true;
+                        final_newline_prefers_trimmed |=
+                            anchor_has_later_alternative(bytes, i + 1, effective_extended);
                     }
                     i += 1;
                 }
@@ -2568,9 +2585,15 @@ pub mod bytes {
                         }
                         b'Z' => {
                             out.extend_from_slice(b"(?-m:$)");
-                            if !absolute_end {
-                                final_newline_fallback = true;
-                            }
+                            final_anchors.push(i);
+                            final_newline_fallback = true;
+                            final_newline_prefers_trimmed |=
+                                anchor_has_later_alternative(bytes, i + 2, effective_extended);
+                            i += 2;
+                        }
+                        b'z' => {
+                            absolute_ends.push(i);
+                            out.extend_from_slice(b"\\z");
                             i += 2;
                         }
                         b'C' => {
@@ -2704,7 +2727,7 @@ pub mod bytes {
                             ));
                         }
                         b'A' | b'B' | b'b' | b'D' | b'd' | b'f' | b'n' | b'r' | b'S' | b's'
-                        | b't' | b'W' | b'w' | b'z' => {
+                        | b't' | b'W' | b'w' => {
                             out.push(b'\\');
                             out.push(escaped);
                             i += 2;
@@ -2737,10 +2760,33 @@ pub mod bytes {
                 }
             }
         }
+        // The two-pass fallback cannot combine an absolute-end assertion in
+        // one branch with a final-newline assertion in another. Adjacent
+        // `\z$` is a single absolute-end assertion and needs no fallback.
+        if !absolute_ends.is_empty() && !final_anchors.is_empty() {
+            if absolute_ends.len() == 1
+                && final_anchors.len() == 1
+                && final_anchors[0] == absolute_ends[0] + 2
+            {
+                final_newline_fallback = false;
+            } else {
+                return Err(Error::unsupported(
+                    final_anchors[0],
+                    "mixed absolute and final-newline anchors",
+                ));
+            }
+        }
+        if final_newline_fallback && keep_count > 0 {
+            return Err(Error::unsupported(
+                final_anchors[0],
+                "reset-start with final-newline fallback",
+            ));
+        }
         let pattern = String::from_utf8(out).expect("translation preserves UTF-8");
         Ok(Translation {
             pattern,
             final_newline_fallback,
+            final_newline_prefers_trimmed,
             keep_prefix,
         })
     }
@@ -2977,6 +3023,14 @@ pub mod bytes {
                     if !anchor_is_terminal(bytes, i + 1, extended) {
                         return Err(Error::unsupported(i, "non-terminal final-newline anchor"));
                     }
+                    if inline_option_may_enable(pattern, b'U')
+                        && ungreedy_quantifier_before_anchor(pattern, i)
+                    {
+                        return Err(Error::unsupported(
+                            i,
+                            "ungreedy final-newline anchor priority",
+                        ));
+                    }
                     let previous = bytes[..i]
                         .iter()
                         .rposition(|byte| !pcre_extended_ascii_whitespace(*byte))
@@ -3098,36 +3152,48 @@ pub mod bytes {
                     .map_or(bytes.len(), |relative| i + relative + 1);
                 continue;
             }
-            return matches!(bytes.get(i), None | Some(b'|' | b')'));
+            match bytes.get(i) {
+                Some(b')') => i += 1,
+                None | Some(b'|') => return true,
+                _ => return false,
+            }
         }
     }
 
-    fn contains_escape(pattern: &str, wanted: u8, extended: bool) -> bool {
-        let bytes = pattern.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if extended && pcre_extended_ascii_whitespace(bytes[i]) {
+    fn anchor_has_later_alternative(bytes: &[u8], mut i: usize, extended: bool) -> bool {
+        loop {
+            while extended
+                && bytes
+                    .get(i)
+                    .is_some_and(|byte| pcre_extended_ascii_whitespace(*byte))
+            {
                 i += 1;
-                continue;
             }
-            if extended && bytes[i] == b'#' {
+            if extended && bytes.get(i) == Some(&b'#') {
                 i = bytes[i..]
                     .iter()
                     .position(|&byte| byte == b'\n')
                     .map_or(bytes.len(), |relative| i + relative + 1);
                 continue;
             }
-            if bytes[i] == b'[' {
-                i = validated_byte_class_end(pattern, i);
-                continue;
+            match bytes.get(i) {
+                Some(b')') => i += 1,
+                Some(b'|') => return true,
+                _ => return false,
             }
-            if bytes[i] == b'\\' {
-                if bytes.get(i + 1) == Some(&wanted) {
-                    return true;
-                }
-                i = escape_atom_end(bytes, i);
-            } else {
-                i += 1;
+        }
+    }
+
+    fn ungreedy_quantifier_before_anchor(pattern: &str, anchor: usize) -> bool {
+        let bytes = pattern.as_bytes();
+        let mut i = 0;
+        while i < anchor {
+            match bytes[i] {
+                b'[' => i = validated_byte_class_end(pattern, i),
+                b'\\' => i = escape_atom_end(bytes, i),
+                b'(' if bytes.get(i + 1) == Some(&b'?') => i += 2,
+                b'*' | b'+' | b'?' | b'}' => return true,
+                _ => i += 1,
             }
         }
         false
@@ -3292,8 +3358,15 @@ pub mod bytes {
         start: usize,
         crlf: bool,
         caseless: bool,
+        unicode_pattern: bool,
     ) -> Result<(String, usize), Error> {
         let (set, end) = parse_byte_class(pattern, start, crlf, caseless)?;
+        if unicode_pattern && caseless && (set[b's' as usize] || set[b'k' as usize]) {
+            return Err(Error::unsupported(
+                start,
+                "Unicode case folding of byte character class",
+            ));
+        }
         let rendered = render_byte_class(&set);
         if !caseless {
             return Ok((rendered, end));

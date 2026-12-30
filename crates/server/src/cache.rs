@@ -1249,7 +1249,7 @@ fn base_key(
     format!(
         "{}\n{host}\n{request_path}\n{representation_path}\n{query}\n{scheme}\n{local_ip}\n{local_port}\n{vhost_id}\n{target}\n{policy_fingerprint}",
         key_component(cfg.server_root.as_os_str().as_bytes()),
-        host = key_component(host.as_bytes()),
+        host = key_component(cache_host_key(host, https).as_bytes()),
         request_path = key_component(request_path.as_bytes()),
         representation_path = key_component(representation_path.as_bytes()),
         scheme = if https { "https" } else { "http" },
@@ -1262,6 +1262,17 @@ fn base_key(
 fn key_component(value: &[u8]) -> String {
     String::from_utf8(httpd_rs_verified::cache_key_hex(value))
         .expect("cache key hex encoding is ASCII")
+}
+
+fn cache_host_key(host: &str, https: bool) -> String {
+    if host.is_empty() {
+        return String::new();
+    }
+    let default_port = if https { 443 } else { 80 };
+    match crate::util::parse_http_authority(host.as_bytes(), default_port) {
+        Some((name, port)) => format!("{name}:{port}"),
+        None => host.to_ascii_lowercase(), // invalid Host cannot reach dispatch
+    }
 }
 
 fn rewrite_map_material(map: &crate::config::RewriteMap) -> String {
@@ -1519,6 +1530,28 @@ fn conditional_hit(req: &Request, entry: &Entry, response: &mut Response) -> boo
         response.body = Body::Empty;
     }
     hit
+}
+
+fn cache_precondition_failed(req: &Request, entry: &Entry) -> bool {
+    // RFC 9110 evaluates If-Match before If-Unmodified-Since. A cache hit
+    // cannot skip either precondition simply because its representation is
+    // fresh: doing so turns a required 412 into a successful 200.
+    if let Some(value) = req.header("if-match") {
+        return match crate::http_fields::parse_entity_tag_list(value) {
+            Some(crate::http_fields::EntityTagList::Any) => false,
+            Some(crate::http_fields::EntityTagList::Tags(tags)) => {
+                let current =
+                    header(&entry.headers, "etag").and_then(crate::http_fields::parse_entity_tag);
+                !current.is_some_and(|current| tags.iter().any(|tag| tag.strong_eq(current)))
+            }
+            None => true,
+        };
+    }
+    req.header("if-unmodified-since").is_some_and(|value| {
+        parse_http_date(value)
+            .zip(header(&entry.headers, "last-modified").and_then(parse_http_date))
+            .is_some_and(|(since, last)| last > since)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1797,7 +1830,7 @@ fn lookup_certified(
         .iter()
         .map(|(n, v)| (Cow::Owned(n.clone()), v.clone()))
         .collect();
-    let age = (now - entry.stored).max(0).to_string();
+    let age = now.saturating_sub(entry.stored).max(0).to_string();
     response
         .headers
         .retain(|(n, _)| !n.eq_ignore_ascii_case("age"));
@@ -1817,7 +1850,13 @@ fn lookup_certified(
             .headers
             .push((Cow::Borrowed("X-Cache-Detail"), b"fresh cache hit".to_vec()));
     }
-    if conditional_hit(req, &entry, &mut response) {
+    if cache_precondition_failed(req, &entry) {
+        response.status = 412;
+        response.body = Body::Empty;
+        response
+            .headers
+            .retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
+    } else if conditional_hit(req, &entry, &mut response) {
         response
             .headers
             .retain(|(n, _)| !n.eq_ignore_ascii_case("content-length"));
@@ -1843,6 +1882,12 @@ fn lookup_certified(
             }
         }
         if !served_file {
+            // A large disk entry intentionally has no resident body bytes.
+            // Eviction or replacement between metadata load and this open
+            // must become a miss, never a 200 HIT with an empty body.
+            if entry.body.len() as u64 != entry.body_len {
+                return None;
+            }
             if response_resident.is_none() {
                 let mut resident = cfg
                     .resource_budget
@@ -3262,7 +3307,17 @@ fn invalidate_disk(cfg: &Config) {
 /// The caller owns the write side of `generation_barrier`.  This makes removal
 /// one transaction with in-memory invalidation and prevents a hit from being
 /// linearized after invalidation has completed.
-fn invalidate_disk_prefix_locked(cfg: &Config, prefix: &[u8]) {
+fn cache_key_matches_invalidation(key: &[u8], host_prefix: &[u8], path: &[u8]) -> bool {
+    let Some(rest) = key.strip_prefix(host_prefix) else {
+        return false;
+    };
+    let mut fields = rest.splitn(3, |byte| *byte == b'\n');
+    let request_path = fields.next();
+    let representation_path = fields.next();
+    request_path == Some(path) || representation_path == Some(path)
+}
+
+fn invalidate_disk_prefix_locked(cfg: &Config, host_prefix: &[u8], path: &[u8]) {
     let Some(root) = &cfg.cache.root else {
         return;
     };
@@ -3289,7 +3344,7 @@ fn invalidate_disk_prefix_locked(cfg: &Config, prefix: &[u8]) {
                 let key = usage.keys.get(*stem).and_then(|key| key.as_deref());
                 httpd_rs_verified::cache_invalidation_remove_admit(
                     key.is_some(),
-                    key.is_some_and(|key| key.starts_with(prefix)),
+                    key.is_some_and(|key| cache_key_matches_invalidation(key, host_prefix, path)),
                 )
             })
             .cloned()
@@ -3312,6 +3367,10 @@ fn invalidate_disk_prefix_locked(cfg: &Config, prefix: &[u8]) {
 }
 
 pub fn invalidate(cfg: &Config, host: &str, path: &str) {
+    invalidate_for_scheme(cfg, host, path, false);
+}
+
+fn invalidate_for_scheme(cfg: &Config, host: &str, path: &str, https: bool) {
     let _generation = generation_barrier()
         .write()
         .unwrap_or_else(|error| error.into_inner());
@@ -3322,17 +3381,23 @@ pub fn invalidate(cfg: &Config, host: &str, path: &str) {
     // Keep the prefix in the same lossless encoding as `base_key`; a lossy
     // `display()` prefix no longer matches keys and would leave stale entries
     // after an unsafe method (F55/I51).
-    let prefix = format!(
-        "{}\n{}\n{}\n",
+    let host_prefix = format!(
+        "{}\n{}\n",
         key_component(cfg.server_root.as_os_str().as_bytes()),
-        key_component(host.as_bytes()),
-        key_component(path.as_bytes()),
+        key_component(cache_host_key(host, https).as_bytes()),
     );
+    let path_component = key_component(path.as_bytes());
     let mut cache = entries().lock().unwrap_or_else(|e| e.into_inner());
     let victims: Vec<String> = cache
         .entries
         .keys()
-        .filter(|key| key.starts_with(&prefix))
+        .filter(|key| {
+            cache_key_matches_invalidation(
+                key.as_bytes(),
+                host_prefix.as_bytes(),
+                path_component.as_bytes(),
+            )
+        })
         .cloned()
         .collect();
     for key in victims {
@@ -3344,7 +3409,7 @@ pub fn invalidate(cfg: &Config, host: &str, path: &str) {
         }
     }
     drop(cache);
-    invalidate_disk_prefix_locked(cfg, prefix.as_bytes());
+    invalidate_disk_prefix_locked(cfg, host_prefix.as_bytes(), path_component.as_bytes());
 }
 
 fn invalidation_location_path(
@@ -3481,7 +3546,7 @@ pub fn invalidate_unsafe_response(
         }
     }
     for path in paths {
-        invalidate(cfg, host, &path);
+        invalidate_for_scheme(cfg, host, &path, https);
     }
 }
 
@@ -4310,6 +4375,7 @@ AddHandler cgi-script .cgi\n\
                     .push(crate::config::ProxyPassRule {
                         prefix: "/x".into(),
                         backend: "http://127.0.0.1:9000/".into(),
+                        nginx_proxy_host: None,
                         sticky_cookie: None,
                         fail_on_status: Vec::new(),
                         route_order: 0,
@@ -5643,6 +5709,23 @@ CacheIgnoreQueryString On\n\
             .contains_key(&selected_index));
         assert!(entries().lock().unwrap().entries.contains_key(&unrelated));
         assert!(disk_load(&cfg, &unrelated).is_some());
+        assert_eq!(cache_host_key("Example.Test:80", false), "example.test:80");
+        disk_store(&cfg, &selected_index, &entry);
+        entries()
+            .lock()
+            .unwrap()
+            .entries
+            .insert(selected_index.clone(), vec![Arc::new(entry.clone())]);
+        // The selected DirectoryIndex URL and a spelling variant of Host
+        // refer to the same representation and must retire together.
+        invalidate(&cfg, "Example.Test:80", "/dir/index.html");
+        assert!(disk_load(&cfg, &selected_index).is_none());
+        assert!(!entries()
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&selected_index));
+        assert!(disk_load(&cfg, &unrelated).is_some());
         assert!(!root.join("orphan.body.tmp").exists());
         #[cfg(unix)]
         assert!(root.join("unrelated-link").is_symlink());
@@ -6352,6 +6435,23 @@ CacheIgnoreQueryString On\n\
             &mut weak_response
         ));
         assert_eq!(weak_response.status, 304);
+
+        let mut if_match = test_request();
+        if_match.headers.insert("if-match", b"\"tag\"".to_vec());
+        assert!(cache_precondition_failed(&if_match, &weak_entry));
+        let strong_entry = Entry {
+            headers: vec![("etag".into(), b"\"tag\"".to_vec())],
+            ..disk_entry(&cfg, b"body", unix_now() + 60)
+        };
+        assert!(!cache_precondition_failed(&if_match, &strong_entry));
+        if_match.headers.insert("if-match", b"\"other\"".to_vec());
+        assert!(cache_precondition_failed(&if_match, &strong_entry));
+        let mut if_unmodified = test_request();
+        if_unmodified.headers.insert(
+            "if-unmodified-since",
+            crate::util::http_date(unix_now() - 3600).into_bytes(),
+        );
+        assert!(cache_precondition_failed(&if_unmodified, &ims_entry));
 
         let comma_entry = Entry {
             headers: vec![("etag".into(), b"\"tag,part\"".to_vec())],

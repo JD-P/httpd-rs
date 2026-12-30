@@ -4,13 +4,34 @@
 use crate::config::Scope;
 use crate::http::Response;
 
-fn duration(spec: &str) -> Option<i64> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExpiryDuration {
+    seconds: i64,
+    modification: bool,
+}
+
+const MAX_EXPIRY_SECONDS: i64 = 100 * 365 * 86_400;
+
+fn bounded_duration(seconds: i64, modification: bool) -> Option<ExpiryDuration> {
+    (0..=MAX_EXPIRY_SECONDS)
+        .contains(&seconds)
+        .then_some(ExpiryDuration {
+            seconds,
+            modification,
+        })
+}
+
+fn duration(spec: &str) -> Option<ExpiryDuration> {
     let spec = spec.trim();
     if let Some(rest) = spec.strip_prefix('M') {
-        return rest.trim().parse().ok();
+        if let Ok(seconds) = rest.trim().parse() {
+            return bounded_duration(seconds, true);
+        }
     }
     if let Some(rest) = spec.strip_prefix('A') {
-        return rest.trim().parse().ok();
+        if let Ok(seconds) = rest.trim().parse() {
+            return bounded_duration(seconds, false);
+        }
     }
     let words: Vec<&str> = spec.split_whitespace().collect();
     let mut i = 0;
@@ -46,7 +67,7 @@ fn duration(spec: &str) -> Option<i64> {
         _ => return None,
     };
     let n = n.checked_mul(seconds)?;
-    Some(if base_mod { n | (1 << 62) } else { n })
+    bounded_duration(n, base_mod)
 }
 
 /// Configuration-time grammar check shared by main configuration and
@@ -99,7 +120,7 @@ pub fn apply(scope: &Scope, resp: &mut Response) {
         })
         .or(scope.header_policy.expires_default.as_deref());
     let Some(spec) = spec else { return };
-    let Some(mut secs) = duration(spec) else {
+    let Some(duration) = duration(spec) else {
         return;
     };
     let Ok(cache_control) = crate::http::response_cache_control(resp) else {
@@ -113,24 +134,20 @@ pub fn apply(scope: &Scope, resp: &mut Response) {
     {
         return;
     }
-    let modification = secs & (1 << 62) != 0;
-    if modification {
-        secs &= !(1 << 62);
-    }
-    let base = if modification {
+    let base = if duration.modification {
         header(resp, "last-modified")
             .and_then(crate::util::parse_http_date)
             .unwrap_or_else(crate::util::unix_now)
     } else {
         crate::util::unix_now()
     };
-    let expires = base.saturating_add(secs);
+    let expires = base.saturating_add(duration.seconds);
     set(
         resp,
         "Expires",
         crate::util::http_date(expires).into_bytes(),
     );
-    let max_age = secs.max(0);
+    let max_age = duration.seconds;
     if !cache_control
         .iter()
         .any(|directive| directive.name == "max-age")
@@ -154,16 +171,28 @@ mod tests {
 
     #[test]
     fn parses_apache_duration_forms() {
-        assert_eq!(duration("access plus 1 day"), Some(86_400));
-        assert_eq!(duration("A3600"), Some(3600));
-        assert_eq!(duration("M60"), Some(60));
+        assert_eq!(
+            duration("access plus 1 day"),
+            bounded_duration(86_400, false)
+        );
+        assert_eq!(
+            duration("Access plus 1 day"),
+            bounded_duration(86_400, false)
+        );
+        assert_eq!(duration("A3600"), bounded_duration(3600, false));
+        assert_eq!(duration("M60"), bounded_duration(60, true));
         assert!(duration("bogus").is_none());
         assert_eq!(
             duration("modification plus 2 weeks"),
-            Some((1 << 62) | 1_209_600)
+            bounded_duration(1_209_600, true)
         );
-        assert_eq!(duration("now 1 month"), Some(2_592_000));
-        assert_eq!(duration("access 1 year"), Some(31_536_000));
+        assert_eq!(duration("now 1 month"), bounded_duration(2_592_000, false));
+        assert_eq!(
+            duration("access 1 year"),
+            bounded_duration(31_536_000, false)
+        );
+        assert!(duration("A-1").is_none());
+        assert!(duration("M4611686018427387904").is_none());
         assert!(duration("access 1 fortnight").is_none());
         assert!(duration("access nope seconds").is_none());
         assert!(duration("access plus 1 hour garbage").is_none());
@@ -195,6 +224,19 @@ mod tests {
             .unwrap();
         assert!(cc.contains("max-age=86400"));
         let _ = http_date_now();
+    }
+
+    #[test]
+    fn compact_modification_duration_uses_last_modified_time() {
+        let modified = crate::util::unix_now() - 86_400;
+        let mut response = Response::new(200);
+        response.headers.push((
+            std::borrow::Cow::Borrowed("Last-Modified"),
+            crate::util::http_date(modified).into_bytes(),
+        ));
+        apply(&active_scope(Some("M3600")), &mut response);
+        let expires = header(&response, "expires").and_then(crate::util::parse_http_date);
+        assert_eq!(expires, Some(modified + 3600));
     }
 
     fn active_scope(spec: Option<&str>) -> Scope {

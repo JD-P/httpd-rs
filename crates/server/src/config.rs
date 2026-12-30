@@ -1426,6 +1426,8 @@ pub struct ProxyRule {
 pub struct ProxyPassRule {
     pub prefix: String,
     pub backend: String,
+    /// Original nginx proxy_pass authority, retained across balancer lowering.
+    pub nginx_proxy_host: Option<String>,
     pub sticky_cookie: Option<String>,
     pub fail_on_status: Vec<u16>,
     /// Position in the merged `ProxyPass`/`ProxyPassMatch` route table.
@@ -2109,7 +2111,13 @@ impl Scope {
             if req.charge_policy_work(work).is_err() {
                 return;
             }
-            let captures = rule.pattern.captures(&subject);
+            let captures = match rule.pattern.captures(&subject) {
+                Ok(captures) => captures,
+                Err(_) => {
+                    let _ = req.charge_policy_work(u64::MAX);
+                    return;
+                }
+            };
             if captures.is_some() == rule.negate {
                 continue;
             }
@@ -4369,7 +4377,9 @@ impl Config {
             vhost.rules.retain(|rule| {
                 if matches!(
                     rule.kind,
-                    MatchKind::Location(_) | MatchKind::LocationMatch(_)
+                    MatchKind::Location(_)
+                        | MatchKind::LocationGlob(_)
+                        | MatchKind::LocationMatch(_)
                 ) {
                     // Apache stores containers in merge-phase order. The
                     // nginx winner machine pairs policies with source order.
@@ -5850,7 +5860,15 @@ impl ParserState {
                     // literal here can silently detach a Directory/Files/
                     // Location policy from the resource it was meant to
                     // protect.
-                    let expanded_args = self.expand_vars(&raw_args, &loc);
+                    let parent_active = self.active();
+                    let expanded_args = if parent_active {
+                        self.expand_vars(&raw_args, &loc)
+                    } else {
+                        // Apache does not expand expressions in an inactive
+                        // IfDefine/IfModule branch. Their variables may be
+                        // absent by construction.
+                        Some(raw_args.clone())
+                    };
                     let expansion_ok = expanded_args.is_some();
                     let args = expanded_args.unwrap_or(raw_args);
                     if name == "ifmodule" {
@@ -5860,7 +5878,6 @@ impl ParserState {
                             }
                         }
                     }
-                    let parent_active = self.active();
                     if parent_active {
                         if let Err(error) = validate_config_section_arity(&name, &args) {
                             self.error(&loc, error);
@@ -7448,7 +7465,8 @@ impl Compile {
             });
             return;
         }
-        if matches!(section, SectionKind::Server | SectionKind::VirtualHost)
+        if self.source != httpd_rs_verified::ConfigIrSource::Nginx
+            && matches!(section, SectionKind::Server | SectionKind::VirtualHost)
             && matches!(
                 name,
                 "require"
@@ -8495,6 +8513,7 @@ impl Compile {
                 let rule = ProxyPassRule {
                     prefix: sealed.prefix.clone(),
                     backend: sealed.backend.clone(),
+                    nginx_proxy_host: sealed.nginx_proxy_host.clone(),
                     sticky_cookie: sealed.sticky_cookie.clone(),
                     fail_on_status: sealed.fail_on_status.clone(),
                     route_order: self.next_route,
@@ -8579,12 +8598,19 @@ impl Compile {
                 }
             }
             "setoutputfilter" => {
-                let kinds = parse_filter_tokens(scope, args);
-                if !kinds.is_empty() {
+                if args.len() == 1 && args[0].eq_ignore_ascii_case("none") {
+                    scope
+                        .compression_policy
+                        .compression_rules
+                        .push(CompressionRule::Set(Vec::new()));
+                } else {
+                    let kinds = parse_filter_tokens(scope, args);
+                    if !kinds.is_empty() {
                     scope
                         .compression_policy
                         .compression_rules
                         .push(CompressionRule::Set(kinds));
+                    }
                 }
             }
             "setinputfilter" | "addinputfilter" => {
@@ -9944,8 +9970,35 @@ fn directory_pattern_matches_exact_req(
     }
 }
 
-fn rule_kind_matches(kind: &MatchKind, fs_path: &Path, url_path: &str, fname: &str) -> bool {
-    match kind {
+/// Apache's directory walk tests each ancestor directory as a slash-terminated
+/// subject. Keep the file leaf as a final unsuffixed candidate so a configured
+/// rule for that exact mapped path retains its existing behavior.
+fn directory_match_subjects(fs_path: &Path) -> Result<Vec<Vec<u8>>, &'static str> {
+    let mut ancestors: Vec<_> = fs_path.ancestors().collect();
+    if ancestors.len() > crate::util::MAX_POLICY_PATH_COMPONENTS + 1 {
+        return Err("directory regex walk exceeds path component limit");
+    }
+    ancestors.reverse();
+    let leaf_is_directory = crate::files::is_dir_cached(fs_path);
+    Ok(ancestors
+        .into_iter()
+        .map(|candidate| {
+            let mut subject = candidate.as_os_str().as_encoded_bytes().to_vec();
+            if (candidate != fs_path || leaf_is_directory) && !subject.ends_with(b"/") {
+                subject.push(b'/');
+            }
+            subject
+        })
+        .collect())
+}
+
+fn rule_kind_matches_result(
+    kind: &MatchKind,
+    fs_path: &Path,
+    url_path: &str,
+    fname: &str,
+) -> Result<bool, &'static str> {
+    Ok(match kind {
         MatchKind::Always => true,
         MatchKind::Directory(p) => {
             use std::os::unix::ffi::OsStrExt;
@@ -9959,14 +10012,23 @@ fn rule_kind_matches(kind: &MatchKind, fs_path: &Path, url_path: &str, fname: &s
                 path_has_prefix(fs_path, p)
             }
         }
-        MatchKind::DirectoryMatch(re) => re.is_match(fs_path.as_os_str().as_encoded_bytes()),
-        MatchKind::Files(re) | MatchKind::FilesMatch(re) => re.is_match(fname.as_bytes()),
+        MatchKind::DirectoryMatch(re) => {
+            let mut matched = false;
+            for subject in directory_match_subjects(fs_path)? {
+                if re.is_match(&subject)? {
+                    matched = true;
+                    break;
+                }
+            }
+            matched
+        }
+        MatchKind::Files(re) | MatchKind::FilesMatch(re) => re.is_match(fname.as_bytes())?,
         MatchKind::FilesGlob(pattern) => {
             crate::glob::fnmatch(pattern.as_bytes(), fname.as_bytes(), false)
         }
         MatchKind::Location(prefix) => {
             if prefix.is_empty() || prefix == "/" {
-                return true;
+                return Ok(true);
             }
             if prefix.ends_with('/') {
                 // A Location ending in "/" is a distinct prefix from the same
@@ -9982,8 +10044,12 @@ fn rule_kind_matches(kind: &MatchKind, fs_path: &Path, url_path: &str, fname: &s
         MatchKind::LocationGlob(pattern) => {
             crate::glob::fnmatch(pattern.as_bytes(), url_path.as_bytes(), true)
         }
-        MatchKind::LocationMatch(re) => re.is_match(url_path.as_bytes()),
-    }
+        MatchKind::LocationMatch(re) => re.is_match(url_path.as_bytes())?,
+    })
+}
+
+fn rule_kind_matches(kind: &MatchKind, fs_path: &Path, url_path: &str, fname: &str) -> bool {
+    rule_kind_matches_result(kind, fs_path, url_path, fname).unwrap_or(false)
 }
 
 fn rule_kind_matches_req(
@@ -10011,13 +10077,17 @@ fn rule_kind_matches_req(
             }
         }
         MatchKind::DirectoryMatch(regex) => {
-            let subject = fs_path.as_os_str().as_encoded_bytes();
-            req.charge_policy_work(
-                (regex.as_str().len() as u64)
-                    .saturating_add(subject.len() as u64)
-                    .saturating_add(1),
-            )?;
-            Ok(regex.is_match(subject))
+            for subject in directory_match_subjects(fs_path)? {
+                req.charge_policy_work(
+                    (regex.as_str().len() as u64)
+                        .saturating_add(subject.len() as u64)
+                        .saturating_add(1),
+                )?;
+                if regex.is_match(&subject)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
         MatchKind::Files(regex) | MatchKind::FilesMatch(regex) => {
             req.charge_policy_work(
@@ -10025,7 +10095,7 @@ fn rule_kind_matches_req(
                     .saturating_add(fname.len() as u64)
                     .saturating_add(1),
             )?;
-            Ok(regex.is_match(fname.as_bytes()))
+            regex.is_match(fname.as_bytes())
         }
         MatchKind::FilesGlob(pattern) => crate::glob::fnmatch_budgeted(
             pattern.as_bytes(),
@@ -10061,7 +10131,7 @@ fn rule_kind_matches_req(
                     .saturating_add(url_path.len() as u64)
                     .saturating_add(1),
             )?;
-            Ok(regex.is_match(url_path.as_bytes()))
+            regex.is_match(url_path.as_bytes())
         }
     }
 }
@@ -10132,8 +10202,13 @@ pub(crate) fn apply_rules_config(
         if rule.phase() == RulePhase::Condition {
             continue;
         }
-        if !rule_kind_matches(&rule.kind, fs_path, url_path, fname) {
-            continue;
+        match rule_kind_matches_result(&rule.kind, fs_path, url_path, fname) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => {
+                s.conditional_error = true;
+                return;
+            }
         }
         merge_rule_delta(s, rule, fs_path, url_path);
         pending.extend(rule.nested.iter().rev());
@@ -10189,7 +10264,6 @@ pub(crate) fn apply_rules_req(
         fname,
         &mut deferred,
     );
-    deferred.sort_by_key(|rule| rule.order);
     apply_deferred_req(
         s,
         &deferred,
@@ -10375,7 +10449,6 @@ pub fn apply_deferred_req(
             fname,
             &mut nested,
         );
-        nested.sort_by_key(|nested_rule| nested_rule.order);
         pending.extend(nested.into_iter().rev());
     }
 }
@@ -13755,6 +13828,24 @@ SSLOptions +StrictRequire\n";
     }
 
     #[test]
+    fn directory_regex_walk_matches_ancestors_and_directory_slashes() {
+        let admin = MatchKind::DirectoryMatch(compile_regex(r"^/srv/www/admin/?$").unwrap());
+        assert!(rule_kind_matches(
+            &admin,
+            Path::new("/srv/www/admin/secret.txt"),
+            "/admin/secret.txt",
+            "secret.txt",
+        ));
+        let dir =
+            std::env::temp_dir().join(format!("httpd-rs-directory-regex-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trailing =
+            MatchKind::DirectoryMatch(compile_regex(&format!("^{}/$", dir.display())).unwrap());
+        assert!(rule_kind_matches(&trailing, &dir, "/", ""));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn files_patterns_support_apache_globs_and_regex() {
         let kind = compile_files_pattern(&["secret*".into()]).unwrap();
         assert!(rule_kind_matches(
@@ -14440,7 +14531,7 @@ SSLOptions +StrictRequire\n";
         .unwrap();
         let redirect = cfg.global.mapping_policy.redirects.first().unwrap();
         assert_eq!(redirect.status, 404);
-        assert!(redirect.regex.as_ref().unwrap().is_match(b"/.env"));
+        assert!(redirect.regex.as_ref().unwrap().is_match(b"/.env").unwrap());
         assert!(cfg
             .global
             .mapping_policy
@@ -14798,6 +14889,11 @@ SSLOptions +StrictRequire\n";
             false,
         )
         .is_err());
+        assert!(load_text(
+            "<IfDefine NOT_DEFINED>\n<Location \"${MISSING}\">\nRequire all denied\n</Location>\n</IfDefine>\n",
+            false,
+        )
+        .is_ok());
     }
 
     #[test]
@@ -15675,6 +15771,40 @@ ServerName localhost\n\
     }
 
     #[test]
+    fn set_env_if_regex_resource_error_poisoned_the_request_policy() {
+        let peer = "127.0.0.1".parse().unwrap();
+        let mut scope = Scope::default();
+        scope.environment_policy.set_env_if.push(Originated::main(
+            parse_env_rule(
+                "setenvif",
+                &["User-Agent".into(), "a{3000}".into(), "BLOCKED=1".into()],
+            )
+            .unwrap(),
+        ));
+        let mut req = test_request("GET");
+        req.headers.insert("user-agent", vec![b'a'; 7_500]);
+        let env = scope.authorization_env(&req, "/", peer);
+        assert!(!env.iter().any(|(name, _)| name == "BLOCKED"));
+        assert!(req.policy_budget_failed());
+
+        let mut safe = Scope::default();
+        safe.environment_policy.set_env_if.push(Originated::main(
+            parse_env_rule(
+                "setenvif",
+                &["User-Agent".into(), "badbot".into(), "BLOCKED=1".into()],
+            )
+            .unwrap(),
+        ));
+        let mut req = test_request("GET");
+        let mut merged = b"badbot".to_vec();
+        merged.resize(72_000, b' ');
+        req.headers.insert("user-agent", merged);
+        let env = safe.authorization_env(&req, "/", peer);
+        assert!(env.contains(&("BLOCKED".into(), b"1".to_vec())));
+        assert!(!req.policy_budget_failed());
+    }
+
+    #[test]
     fn access_file_prefilter_consumes_the_request_policy_budget() {
         let mut cfg = load_text("Listen 127.0.0.1:0\n", false).unwrap();
         cfg.override_enabled = true;
@@ -15691,23 +15821,44 @@ ServerName localhost\n\
         // Apache's directive PCRE mode is byte-oriented and ASCII by default.
         // Pin both the deny-guard and positive-gate directions at the shared
         // compiler used by SetEnvIf, rewrite and match containers.
-        assert!(!compile_regex(r"^\w+$").unwrap().is_match("é".as_bytes()));
-        assert!(!compile_regex(r"^\d+$").unwrap().is_match("١٢٣".as_bytes()));
+        assert!(!compile_regex(r"^\w+$")
+            .unwrap()
+            .is_match("é".as_bytes())
+            .unwrap());
+        assert!(!compile_regex(r"^\d+$")
+            .unwrap()
+            .is_match("١٢٣".as_bytes())
+            .unwrap());
         assert!(!compile_regex(r"^\s+$")
             .unwrap()
-            .is_match("\u{a0}".as_bytes()));
+            .is_match("\u{a0}".as_bytes())
+            .unwrap());
         assert!(compile_regex(r"\badmin\b")
             .unwrap()
-            .is_match("éadmin".as_bytes()));
-        assert!(compile_regex(r"^\W+$").unwrap().is_match("é".as_bytes()));
-        assert!(compile_regex(r"^\D+$").unwrap().is_match("١٢٣".as_bytes()));
+            .is_match("éadmin".as_bytes())
+            .unwrap());
+        assert!(compile_regex(r"^\W+$")
+            .unwrap()
+            .is_match("é".as_bytes())
+            .unwrap());
+        assert!(compile_regex(r"^\D+$")
+            .unwrap()
+            .is_match("١٢٣".as_bytes())
+            .unwrap());
         assert!(compile_regex(r"^\S+$")
             .unwrap()
-            .is_match("\u{a0}".as_bytes()));
-        assert!(compile_regex(r"^\w+$").unwrap().is_match(b"admin_1"));
-        assert!(compile_regex(r"^\d+$").unwrap().is_match(b"123"));
-        assert!(compile_regex(r"^\s+$").unwrap().is_match(b" \t"));
-        assert!(!compile_regex(r"\badmin\b").unwrap().is_match(b"xadminx"));
+            .is_match("\u{a0}".as_bytes())
+            .unwrap());
+        assert!(compile_regex(r"^\w+$")
+            .unwrap()
+            .is_match(b"admin_1")
+            .unwrap());
+        assert!(compile_regex(r"^\d+$").unwrap().is_match(b"123").unwrap());
+        assert!(compile_regex(r"^\s+$").unwrap().is_match(b" \t").unwrap());
+        assert!(!compile_regex(r"\badmin\b")
+            .unwrap()
+            .is_match(b"xadminx")
+            .unwrap());
         assert!(compile_regex(r"(?u)^\w+$").is_err());
         assert!(compile_regex(r"(?iu:^\w+$)").is_err());
         assert!(compile_regex(r"(?R)").is_err());
@@ -15716,11 +15867,11 @@ ServerName localhost\n\
         // In PCRE2 these are escaped literal angle brackets, not the
         // Rust-regex word-boundary extensions of the same spelling.
         let escaped_lt = compile_regex(r"\<").unwrap();
-        assert!(escaped_lt.is_match(b"<"));
-        assert!(!escaped_lt.is_match(b"word"));
+        assert!(escaped_lt.is_match(b"<").unwrap());
+        assert!(!escaped_lt.is_match(b"word").unwrap());
         let escaped_gt = compile_regex(r"\>").unwrap();
-        assert!(escaped_gt.is_match(b">"));
-        assert!(!escaped_gt.is_match(b"word"));
+        assert!(escaped_gt.is_match(b">").unwrap());
+        assert!(!escaped_gt.is_match(b"word").unwrap());
         assert!(compile_regex(r"\b{start}").is_err());
         assert!(compile_regex(r"\B{end-half}").is_err());
         assert!(compile_regex("(?x)(?\r)").is_err());
@@ -18760,10 +18911,19 @@ impl Config {
         url_path: &str,
     ) -> (Scope, Option<usize>) {
         if let Some(index) = vhost.and_then(|value| self.vhost_position(value)) {
-            if let Some((route, declaration_order)) =
-                self.route_program.select_with_identity(index, url_path)
+            match self
+                .route_program
+                .select_with_identity_checked(index, url_path)
             {
-                return (route.clone(), Some(declaration_order));
+                Ok(Some((route, declaration_order))) => {
+                    return (route.clone(), Some(declaration_order));
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let mut scope = vhost.map(|v| &v.scope).unwrap_or(&self.global).clone();
+                    scope.conditional_error = true;
+                    return (scope, None);
+                }
             }
         }
         (
@@ -18980,7 +19140,7 @@ impl Config {
                                 .saturating_add(proxy_url.len() as u64)
                                 .saturating_add(1),
                         )
-                        .map(|()| re.is_match(proxy_url.as_bytes())),
+                        .and_then(|()| re.is_match(proxy_url.as_bytes())),
                 };
                 match result {
                     Ok(true) => {
@@ -19035,7 +19195,6 @@ impl Config {
         let mut deferred: Vec<ScopeRule> = Vec::new();
         let mut s =
             self.effective_scope_req_deferred(vhost, fs_path, url_path, req, peer, &mut deferred);
-        deferred.sort_by_key(|rule| rule.order);
         let fname = fs_path
             .file_name()
             .map(|f| f.to_string_lossy().to_string())
@@ -19136,17 +19295,17 @@ impl Config {
         vhost: Option<&VHost>,
         url_path: &str,
     ) -> bool {
-        fn scope_may_terminate(scope: &Scope, url_path: &str) -> bool {
+        fn scope_may_terminate(scope: &Scope, url_path: &str, nginx: bool) -> bool {
             let rewrite_matches = scope.rewrite_policy.rewrite_rules.iter().any(|rule| {
                 if rule.per_dir || rule.filesystem_context {
                     return true;
                 }
-                let matched = rule.pattern.is_match(url_path.as_bytes());
+                let matched = rule.pattern.is_match(url_path.as_bytes()).unwrap_or(true);
                 matched != rule.negated
             });
             let redirect_matches = scope.mapping_policy.redirects.iter().any(|redirect| {
                 if let Some(regex) = &redirect.regex {
-                    regex.is_match(url_path.as_bytes())
+                    regex.is_match(url_path.as_bytes()).unwrap_or(true)
                 } else if redirect.from.ends_with('/') {
                     url_path.starts_with(&redirect.from)
                 } else {
@@ -19155,24 +19314,25 @@ impl Config {
                             && url_path.as_bytes().get(redirect.from.len()) == Some(&b'/'))
                 }
             });
-            let proxy_matches = scope
+            let proxy_matches = scope.proxy_policy.proxy_passes.iter().any(|rule| {
+                if nginx {
+                    url_path.starts_with(&rule.prefix)
+                } else {
+                    crate::util::route_prefix_suffix(&rule.prefix, url_path).is_some()
+                }
+            }) || scope
                 .proxy_policy
-                .proxy_passes
+                .proxy_rules
                 .iter()
-                .any(|rule| crate::util::route_prefix_suffix(&rule.prefix, url_path).is_some())
-                || scope
-                    .proxy_policy
-                    .proxy_rules
-                    .iter()
-                    .any(|rule| rule.pattern.is_match(url_path.as_bytes()));
+                .any(|rule| rule.pattern.is_match(url_path.as_bytes()).unwrap_or(true));
             rewrite_matches || redirect_matches || proxy_matches
         }
 
-        fn rules_may_terminate(rules: &[ScopeRule], url_path: &str) -> bool {
-            fn nested_may_terminate(rules: &[ScopeRule], url_path: &str) -> bool {
+        fn rules_may_terminate(rules: &[ScopeRule], url_path: &str, nginx: bool) -> bool {
+            fn nested_may_terminate(rules: &[ScopeRule], url_path: &str, nginx: bool) -> bool {
                 rules.iter().any(|rule| {
-                    scope_may_terminate(&rule.delta, url_path)
-                        || nested_may_terminate(&rule.nested, url_path)
+                    scope_may_terminate(&rule.delta, url_path, nginx)
+                        || nested_may_terminate(&rule.nested, url_path, nginx)
                 })
             }
 
@@ -19183,11 +19343,12 @@ impl Config {
                         | MatchKind::LocationGlob(_)
                         | MatchKind::LocationMatch(_)
                 );
-                let matches =
-                    location && rule_kind_matches(&rule.kind, Path::new(""), url_path, "");
+                let matches = location
+                    && rule_kind_matches_result(&rule.kind, Path::new(""), url_path, "")
+                        .unwrap_or(true);
                 matches
-                    && (scope_may_terminate(&rule.delta, url_path)
-                        || nested_may_terminate(&rule.nested, url_path))
+                    && (scope_may_terminate(&rule.delta, url_path, nginx)
+                        || nested_may_terminate(&rule.nested, url_path, nginx))
             })
         }
 
@@ -19196,7 +19357,8 @@ impl Config {
         let rules = vhost
             .map(|v| v.rules.as_slice())
             .unwrap_or(self.global_rules.as_slice());
-        scope_may_terminate(base, url_path) || rules_may_terminate(rules, url_path)
+        let nginx = self.route_program.is_nginx();
+        scope_may_terminate(base, url_path, nginx) || rules_may_terminate(rules, url_path, nginx)
     }
 
     /// Start a request scope at the inherited base and collect only the
@@ -19346,30 +19508,50 @@ impl Config {
         let rules: &[ScopeRule] = vhost
             .map(|v| v.rules.as_slice())
             .unwrap_or(self.global_rules.as_slice());
-        for rule in rules {
-            if rule.condition.is_some() || rule.branch != ConditionBranch::Normal {
-                continue;
-            }
-            let MatchKind::DirectoryMatch(re) = &rule.kind else {
-                continue;
-            };
-            if req.is_some_and(|req| {
-                req.charge_policy_work(
-                    (re.as_str().len() as u64)
-                        .saturating_add(fs_path.as_os_str().as_encoded_bytes().len() as u64)
-                        .saturating_add(1),
-                )
-                .is_err()
-            }) {
+        if !rules
+            .iter()
+            .any(|rule| matches!(rule.kind, MatchKind::DirectoryMatch(_)))
+        {
+            return;
+        }
+        let subjects = match directory_match_subjects(fs_path) {
+            Ok(subjects) => subjects,
+            Err(_) => {
                 scope.conditional_error = true;
                 return;
             }
-            if !re.is_match(fs_path.as_os_str().as_encoded_bytes()) {
-                continue;
-            }
-            merge_rule_delta(scope, rule, fs_path, url_path);
-            for nested in &rule.nested {
-                defer_rule_by_verified_phase(nested, files, locations, conditionals);
+        };
+        for subject in subjects {
+            for rule in rules {
+                if rule.condition.is_some() || rule.branch != ConditionBranch::Normal {
+                    continue;
+                }
+                let MatchKind::DirectoryMatch(re) = &rule.kind else {
+                    continue;
+                };
+                if req.is_some_and(|req| {
+                    req.charge_policy_work(
+                        (re.as_str().len() as u64)
+                            .saturating_add(subject.len() as u64)
+                            .saturating_add(1),
+                    )
+                    .is_err()
+                }) {
+                    scope.conditional_error = true;
+                    return;
+                }
+                match re.is_match(&subject) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(_) => {
+                        scope.conditional_error = true;
+                        return;
+                    }
+                }
+                merge_rule_delta(scope, rule, fs_path, url_path);
+                for nested in &rule.nested {
+                    defer_rule_by_verified_phase(nested, files, locations, conditionals);
+                }
             }
         }
     }

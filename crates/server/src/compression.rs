@@ -435,21 +435,23 @@ fn alter_etag(resp: &mut Response, kind: CompressionKind, scope: &Scope) {
         AlterEtag::NoChange => {}
         AlterEtag::Remove => remove_header(resp, "etag"),
         AlterEtag::AddSuffix => {
-            let suffix = format!("-{}", kind.encoding());
+            let suffix = format!("-{}", kind.encoding()).into_bytes();
             for (name, value) in &mut resp.headers {
                 if !name.eq_ignore_ascii_case("etag") {
                     continue;
                 }
-                let mut text = String::from_utf8_lossy(value).into_owned();
-                if text.ends_with(&suffix) || text.ends_with(&format!("{suffix}\"")) {
+                if value.ends_with(&suffix)
+                    || value
+                        .strip_suffix(b"\"")
+                        .is_some_and(|prefix| prefix.ends_with(&suffix))
+                {
                     return;
                 }
-                if let Some(pos) = text.rfind('"') {
-                    text.insert_str(pos, &suffix);
+                if let Some(pos) = value.iter().rposition(|byte| *byte == b'"') {
+                    value.splice(pos..pos, suffix);
                 } else {
-                    text.push_str(&suffix);
+                    value.extend_from_slice(&suffix);
                 }
-                *value = text.into_bytes();
                 return;
             }
         }
@@ -706,6 +708,11 @@ fn finalize_inner(
         return;
     };
 
+    // HEAD preconditions select the same identity representation as a HEAD
+    // 200. Its 304 must retain that validator and encoding policy.
+    if req.is_head() {
+        return;
+    }
     if resp.status == 304 {
         alter_etag(resp, kind, scope);
         set_header(
@@ -717,9 +724,6 @@ fn finalize_inner(
     }
     // HEAD has no body to compress; keep the identity headers/length rather
     // than advertising an encoded representation whose length we cannot know.
-    if req.is_head() {
-        return;
-    }
 
     #[cfg(test)]
     let fallback_context;
@@ -1532,6 +1536,15 @@ mod tests {
         alter_etag(&mut r, CompressionKind::Gzip, &scope);
         alter_etag(&mut r, CompressionKind::Gzip, &scope);
         assert_eq!(header_str(&r, "etag").as_deref(), Some("plain-gzip"));
+        let mut obs_text = Response::new(200);
+        obs_text
+            .headers
+            .push((Cow::Borrowed("ETag"), b"\"\x80tag\"".to_vec()));
+        alter_etag(&mut obs_text, CompressionKind::Gzip, &scope);
+        assert_eq!(
+            header(&obs_text, "etag"),
+            Some(b"\"\x80tag-gzip\"".as_slice())
+        );
     }
 
     #[test]
@@ -1623,6 +1636,14 @@ mod tests {
             .push((Cow::Borrowed("ETag"), b"\"cached\"".to_vec()));
         finalize(&scope, &request("gzip"), &mut r, b"/x");
         assert_eq!(header_str(&r, "content-encoding").as_deref(), Some("gzip"));
+        let mut head = request("gzip");
+        head.method = "HEAD".into();
+        let mut r = Response::new(304);
+        r.headers
+            .push((Cow::Borrowed("ETag"), b"\"cached\"".to_vec()));
+        finalize(&scope, &head, &mut r, b"/x");
+        assert_eq!(header(&r, "etag"), Some(b"\"cached\"".as_slice()));
+        assert!(header(&r, "content-encoding").is_none());
 
         let mut r = response(b"ignored", "text/plain");
         r.body = Body::Stream {

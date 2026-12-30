@@ -19,6 +19,42 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
 
+/// Give each source file's local `<If>/<Else>` chain a request-wide identity.
+/// Access files restart their chain numbers at zero, and a file can contribute
+/// conditions in both the Directory and Files phases.
+pub(crate) fn rebase_rule_chains(
+    rule: &mut ScopeRule,
+    source: usize,
+    chain_ids: &mut HashMap<(usize, usize), usize>,
+    next_id: &mut usize,
+) {
+    let mut nodes = vec![rule];
+    while let Some(node) = nodes.pop() {
+        if let Some(local) = node.chain {
+            let id = *chain_ids.entry((source, local)).or_insert_with(|| {
+                let id = *next_id;
+                *next_id += 1;
+                id
+            });
+            node.chain = Some(id);
+        }
+        nodes.extend(node.nested.iter_mut());
+    }
+}
+
+fn append_conditionals(
+    source: usize,
+    pending: &mut Vec<ScopeRule>,
+    ordered: &mut Vec<ScopeRule>,
+    chain_ids: &mut HashMap<(usize, usize), usize>,
+    next_id: &mut usize,
+) {
+    for mut rule in pending.drain(..) {
+        rebase_rule_chains(&mut rule, source, chain_ids, next_id);
+        ordered.push(rule);
+    }
+}
+
 /// Fail-closed executable wrapper around the verified request-policy state
 /// machine. Keeping this in the reference evaluator gives runtime tests and
 /// fuzzers one interface for phase ordering, rewrite invalidation,
@@ -270,7 +306,7 @@ pub fn effective_scope_with_layers_and_file_name(
     };
     let mut base_config_files = Vec::new();
     let mut config_locations = Vec::new();
-    let mut config_conditionals = Vec::new();
+    let mut base_conditionals = Vec::new();
     let mut scope = cfg.effective_scope_req_base_deferred_with_file_name(
         vhost,
         fs_path,
@@ -280,7 +316,7 @@ pub fn effective_scope_with_layers_and_file_name(
         fname,
         &mut base_config_files,
         &mut config_locations,
-        &mut config_conditionals,
+        &mut base_conditionals,
     );
     let docroot = cfg.documentation_root_for(vhost);
     // Build the verified stage plan.  One `Walk` step consumes exactly one
@@ -314,8 +350,13 @@ pub fn effective_scope_with_layers_and_file_name(
     let mut config_file_layers: Vec<Vec<ScopeRule>> = vec![Vec::new(); dirs.len()];
     let mut access_file_layers: Vec<Vec<ScopeRule>> = vec![Vec::new(); dirs.len()];
     let mut directory_match_files = Vec::new();
+    let mut config_conditionals = Vec::new();
     let mut htaccess_conditionals = Vec::new();
+    let mut ordered_conditionals = Vec::new();
+    let mut chain_ids = HashMap::new();
+    let mut next_chain_id = 0;
     for step in crate::verified::access_plan_exec(&present) {
+        let mut access_source = 0;
         match step {
             crate::verified::AccessStep::DirectoryConfig { depth } => {
                 let dir = &dirs[depth];
@@ -335,6 +376,7 @@ pub fn effective_scope_with_layers_and_file_name(
                 config_file_layers[depth] = dir_config_files;
             }
             crate::verified::AccessStep::DirectoryAccess { depth } => {
+                access_source = depth + 1;
                 let dir = &dirs[depth];
                 let layer = layers
                     .iter()
@@ -398,6 +440,7 @@ pub fn effective_scope_with_layers_and_file_name(
                 );
             }
             crate::verified::AccessStep::FilesAccess { depth } => {
+                access_source = depth + 1;
                 apply_normal_rule_list(
                     &access_file_layers[depth],
                     &mut scope,
@@ -436,12 +479,33 @@ pub fn effective_scope_with_layers_and_file_name(
                     &mut config_conditionals,
                 );
             }
-            crate::verified::AccessStep::ConfigConditions
-            | crate::verified::AccessStep::AccessConditions => {}
+            crate::verified::AccessStep::DeferredConditions => {}
+        }
+        append_conditionals(
+            0,
+            &mut config_conditionals,
+            &mut ordered_conditionals,
+            &mut chain_ids,
+            &mut next_chain_id,
+        );
+        if access_source != 0 {
+            append_conditionals(
+                access_source,
+                &mut htaccess_conditionals,
+                &mut ordered_conditionals,
+                &mut chain_ids,
+                &mut next_chain_id,
+            );
         }
     }
-    config_conditionals.sort_by_key(|rule| rule.order);
-    (scope, config_conditionals, htaccess_conditionals)
+    append_conditionals(
+        0,
+        &mut base_conditionals,
+        &mut ordered_conditionals,
+        &mut chain_ids,
+        &mut next_chain_id,
+    );
+    (scope, ordered_conditionals, Vec::new())
 }
 
 /// Apply the deferred conditional rules from `effective_scope_req`.
@@ -625,14 +689,7 @@ mod tests {
     fn verified_plan_pairs_one_walk_with_each_directory() {
         let present = [false, true, true];
         let plan = crate::verified::access_plan_exec(&present);
-        assert_eq!(
-            crate::verified::condition_source_plan_exec(),
-            vec![
-                crate::verified::ConditionSource::Config,
-                crate::verified::ConditionSource::Access,
-            ]
-        );
-        assert_eq!(plan.len(), present.len() * 2 + 2 * 2 + 7);
+        assert_eq!(plan.len(), present.len() * 2 + 2 * 2 + 6);
         assert_eq!(
             &plan[..5],
             &[
@@ -666,10 +723,71 @@ mod tests {
             &[
                 crate::verified::AccessStep::DirectoryMatchFiles,
                 crate::verified::AccessStep::ConfigLocation,
-                crate::verified::AccessStep::ConfigConditions,
-                crate::verified::AccessStep::AccessConditions,
+                crate::verified::AccessStep::DeferredConditions,
             ]
         );
+    }
+
+    #[test]
+    fn conditional_order_follows_directory_then_location_phases() {
+        let cfg = load(
+            "condition-phase-over-source-order",
+            concat!(
+                "Listen 127.0.0.1:0\n",
+                "<Location /admin>\n",
+                "<If \"true\">\nRequire all denied\n</If>\n",
+                "</Location>\n",
+                "<Directory /srv/www>\n",
+                "<If \"true\">\nRequire all granted\n</If>\n",
+                "</Directory>\n",
+            ),
+        );
+        let req = request();
+        let path = Path::new("/srv/www/admin/secret.txt");
+        let peer = "127.0.0.1".parse().unwrap();
+        let (mut scope, conditions) =
+            effective_scope_req(&cfg, None, path, "/admin/secret.txt", &req, peer);
+        assert_eq!(conditions.len(), 2);
+        assert!(format!("{:?}", conditions[0].delta.authorization.requires).contains("AllGranted"));
+        assert!(format!("{:?}", conditions[1].delta.authorization.requires).contains("AllDenied"));
+        apply_conditionals(
+            &cfg,
+            None,
+            &mut scope,
+            &conditions,
+            path,
+            "/admin/secret.txt",
+            &req,
+            peer,
+        );
+        assert!(format!("{:?}", scope.authorization.requires).contains("AllDenied"));
+    }
+
+    #[test]
+    fn access_files_with_local_chain_zero_get_distinct_request_ids() {
+        let cfg = load(
+            "access-chain-identity",
+            concat!(
+                "Listen 127.0.0.1:0\n",
+                "<If \"false\">\nRequire all granted\n</If>\n",
+                "<Else>\nRequire all denied\n</Else>\n",
+            ),
+        );
+        let mut parent = cfg.global_rules.clone();
+        let mut child = cfg.global_rules.clone();
+        assert_eq!(parent.len(), 2);
+        assert_eq!(parent[0].chain, parent[1].chain);
+        let mut ids = HashMap::new();
+        let mut next = 0;
+        for rule in &mut parent {
+            rebase_rule_chains(rule, 1, &mut ids, &mut next);
+        }
+        for rule in &mut child {
+            rebase_rule_chains(rule, 2, &mut ids, &mut next);
+        }
+        assert_eq!(parent[0].chain, parent[1].chain);
+        assert_eq!(child[0].chain, child[1].chain);
+        assert_ne!(parent[0].chain, child[0].chain);
     }
 
     #[test]
@@ -679,14 +797,14 @@ mod tests {
         // verified iterative phase builders through the combined plan.
         let present = vec![false; 20_000];
         let plan = crate::verified::access_plan_exec(&present);
-        assert_eq!(plan.len(), present.len() * 2 + 7);
+        assert_eq!(plan.len(), present.len() * 2 + 6);
         assert_eq!(
             plan.first(),
             Some(&crate::verified::AccessStep::DirectoryConfig { depth: 0 })
         );
         assert_eq!(
             plan.last(),
-            Some(&crate::verified::AccessStep::AccessConditions)
+            Some(&crate::verified::AccessStep::DeferredConditions)
         );
     }
 

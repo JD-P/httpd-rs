@@ -42,6 +42,10 @@ PROXY_CASES = {
     "/keep/item?x=1": "/keep/item?x=1",
     "/replace/item?x=1": "/base/item?x=1",
     "/balanced/item?x=1": "/base/item?x=1",
+    # nginx location prefixes consume bytes, including a partial segment.
+    "/api_keys.txt": "/v1/_keys.txt",
+    # A named upstream with a URI lacking a trailing slash does not insert one.
+    "/named/admin": "/v1admin",
 }
 
 
@@ -54,6 +58,7 @@ class EchoBackend(BaseHTTPRequestHandler):
         body = (
             f"path={self.path}\n"
             f"host={self.headers.get('Host', '')}\n"
+            f"x-proxy-host={self.headers.get('X-Proxy-Host', '')}\n"
             f"x-uri={self.headers.get('X-URI', '')}\n"
             f"x-peer={self.headers.get('X-Peer', '')}\n"
         ).encode()
@@ -407,6 +412,11 @@ http {{
       proxy_set_header X-Peer $proxy_add_x_forwarded_for;
       proxy_pass http://app/base/;
     }}
+    location /api {{ proxy_pass http://127.0.0.1:{backend_port}/v1/; }}
+    location /named/ {{
+      proxy_set_header X-Proxy-Host $proxy_host;
+      proxy_pass http://app/v1;
+    }}
     location /transport-secure/ {{ proxy_pass https://transport_app; }}
     location /transport-plain/ {{ proxy_pass http://transport_app; }}
     location /headers/ {{
@@ -414,6 +424,7 @@ http {{
       add_header X-Child sibling always;
     }}
     location /alias/ {{ alias {alias_root}/; }}
+    location /img {{ alias {alias_root}/; }}
     location /fallback/ {{ try_files $uri $uri/ /fallback.html?$args; }}
     location /errors/ {{ error_page 404 /404.html; }}
     location /expiring/ {{ expires 1h; }}
@@ -596,6 +607,9 @@ def main() -> int:
         alias_root = temp / "alias-root"
         alias_root.mkdir()
         (alias_root / "fixture.txt").write_text("aliased\n", encoding="utf-8")
+        (alias_root / "_backup.env").write_text("aliased-prefix\n", encoding="utf-8")
+        (root / "img_backup.env").write_text("wrong-root\n", encoding="utf-8")
+        (root / "api_keys.txt").write_text("wrong-root\n", encoding="utf-8")
 
         (
             nginx_port,
@@ -716,6 +730,11 @@ def main() -> int:
                 expected_line = f"path={expected_path}\n".encode()
                 if stock_result != ours_result or not stock_result[6].startswith(expected_line):
                     failures.append((path, expected_path, stock_result, ours_result))
+                if path == "/named/admin" and (
+                    b"host=app\n" not in stock_result[6]
+                    or b"x-proxy-host=app\n" not in stock_result[6]
+                ):
+                    failures.append((path, "named upstream Host and $proxy_host", stock_result, ours_result))
             transport_start = len(transport_backend.modes)
             stock_secure = request(nginx_port, "/transport-secure/item")
             ours_secure = request(httpd_port, "/transport-secure/item")
@@ -812,6 +831,7 @@ def main() -> int:
                     failures.append((host, "nginx server_name precedence", stock_result, ours_result))
             feature_cases = (
                 ("/alias/fixture.txt", b"aliased\n", None),
+                ("/img_backup.env", b"aliased-prefix\n", "raw-prefix alias"),
                 ("/fallback/deep/path?x=1", b"fallback\n", None),
                 ("/errors/missing", b"custom-error\n", None),
                 ("/headers/", b"headers\n", "child-replaces-parent"),

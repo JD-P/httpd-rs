@@ -602,6 +602,69 @@ pub(crate) struct AuthorizedRecoveryRedirect {
     location: Vec<u8>,
 }
 
+/// nginx `return` executes in the rewrite phase, before access control. This
+/// move-only admission binds that configured terminal response without
+/// manufacturing a content-resource grant.
+pub(crate) struct ConfiguredNginxRedirect {
+    generation: crate::config::ConfigurationGeneration,
+    scope: Scope,
+    public_url_path: String,
+    status: u16,
+    location: Vec<u8>,
+}
+
+impl ConfiguredNginxRedirect {
+    pub(crate) fn new(
+        cfg: &crate::config::Config,
+        scope: &Scope,
+        redirect: &crate::config::Redirect,
+        public_url_path: &str,
+        status: u16,
+        location: Vec<u8>,
+    ) -> Option<Self> {
+        let configured = cfg.route_program.is_nginx()
+            && redirect.projection == crate::config::RedirectProjection::Exact
+            && scope
+                .mapping_policy
+                .redirects
+                .iter()
+                .any(|candidate| std::ptr::eq(candidate, redirect))
+            && redirect.status == status;
+        (configured
+            && httpd_rs_verified::redirect_outcome_admit(
+                httpd_rs_verified::TransformSink::Redirect,
+                true,
+                true,
+                !location.is_empty(),
+                status,
+            ))
+        .then(|| Self {
+            generation: cfg.authorization_generation(),
+            scope: scope.clone(),
+            public_url_path: public_url_path.to_owned(),
+            status,
+            location,
+        })
+    }
+
+    pub(crate) fn require_redirect(
+        &self,
+        generation: crate::config::ConfigurationGeneration,
+        status: u16,
+        location: &[u8],
+    ) -> bool {
+        self.generation == generation && self.status == status && self.location == location
+    }
+
+    pub(crate) fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    pub(crate) fn public_url_path(&self) -> &str {
+        &self.public_url_path
+    }
+}
+
 impl AuthorizedRecoveryRedirect {
     pub(crate) fn from_error_document(
         generation: crate::config::ConfigurationGeneration,

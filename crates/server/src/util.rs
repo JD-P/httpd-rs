@@ -833,7 +833,7 @@ mod tests {
     fn capture_expansion_is_bounded_before_replacement() {
         let regex = crate::apache_regex::Regex::new("^/(.*)$").unwrap();
         let input = format!("/{}", "x".repeat(8190));
-        let captures = regex.captures(input.as_bytes()).unwrap();
+        let captures = regex.captures(input.as_bytes()).unwrap().unwrap();
         assert_eq!(
             expand_regex_captures("/safe/$1", input.as_bytes(), &captures).unwrap(),
             format!("/safe/{}", "x".repeat(8190))
@@ -848,7 +848,7 @@ mod tests {
         // `$2`, allowing request bytes to select another capture.
         let nested = crate::apache_regex::Regex::new("^/([^/]+)/(.+)$").unwrap();
         let nested_input = b"/safe/$1";
-        let nested_captures = nested.captures(nested_input).unwrap();
+        let nested_captures = nested.captures(nested_input).unwrap().unwrap();
         assert_eq!(
             expand_regex_captures("/root/$2", nested_input, &nested_captures).unwrap(),
             "/root/$1"
